@@ -1,0 +1,39 @@
+# ShadowCast — Codemagic fallback compile check.
+#
+# Only needed if GitHub's xcode-27 runner pool is unavailable/queued forever.
+# Codemagic reads this file from the repo root; connect the GitHub repo in
+# Codemagic and start the "ios-compile-check" workflow manually.
+workflows:
+  ios-compile-check:
+    name: iOS compile check (unsigned)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+    scripts:
+      - name: Show toolchain
+        script: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphone || true
+      - name: Install XcodeGen and generate project
+        script: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build (unsigned)
+        script: |
+          set -o pipefail
+          xcodebuild build \
+            -project ShadowCast.xcodeproj \
+            -scheme ShadowCast \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee build.log
+    artifacts:
+      - build.log
