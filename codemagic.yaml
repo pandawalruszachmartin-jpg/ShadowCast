@@ -1,8 +1,9 @@
-# ShadowCast — Codemagic fallback compile check.
+# ShadowCast — Codemagic builds (the working CI lane; GitHub's xcode-27
+# runner pool is broken).
 #
-# Only needed if GitHub's xcode-27 runner pool is unavailable/queued forever.
-# Codemagic reads this file from the repo root; connect the GitHub repo in
-# Codemagic and start the "ios-compile-check" workflow manually.
+# ios-unsigned-ipa runs on push to main and produces ShadowCast.ipa for
+# AltStore sideloading. ios-compile-check is manual-only (same compile,
+# no IPA) so pushes don't burn free minutes on a duplicate build.
 workflows:
   ios-compile-check:
     name: iOS compile check (unsigned)
@@ -10,13 +11,9 @@ workflows:
     max_build_duration: 60
     environment:
       xcode: latest
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        - pattern: main
-          include: true
-          source: true
+    # No triggering block: manual-only. The IPA workflow below builds the
+    # same code on push and also produces ShadowCast.ipa, so auto-running
+    # this too just burns free Codemagic minutes on a duplicate compile.
     scripts:
       - name: Show toolchain
         script: |
@@ -26,6 +23,11 @@ workflows:
         script: |
           brew install xcodegen
           xcodegen generate
+      - name: Resolve Swift packages (Google Cast SDK)
+        script: |
+          xcodebuild -resolvePackageDependencies \
+            -project ShadowCast.xcodeproj \
+            -scheme ShadowCast
       - name: Build (unsigned)
         script: |
           set -o pipefail
@@ -60,6 +62,11 @@ workflows:
         script: |
           brew install xcodegen
           xcodegen generate
+      - name: Resolve Swift packages (Google Cast SDK)
+        script: |
+          xcodebuild -resolvePackageDependencies \
+            -project ShadowCast.xcodeproj \
+            -scheme ShadowCast
       - name: Build unsigned .app (Release, generic iOS device)
         script: |
           set -o pipefail
@@ -84,6 +91,38 @@ workflows:
           # an ad-hoc signature (no certificate needed); AltStore strips
           # this and re-signs with Zach's free Apple ID, but now it can see
           # and request the entitlement.
+          # M3: the Google Cast SDK is a dynamic framework. XcodeGen +
+          # SPM sometimes links it without embedding it into the .app,
+          # which crashes at launch (dyld: Library not loaded). If any
+          # expected framework is missing from Frameworks/, copy the
+          # device slice in from the resolved package artifacts.
+          mkdir -p "$APP/Frameworks"
+          if [ ! -d "$APP/Frameworks/GoogleCast.framework" ]; then
+            echo "GoogleCast.framework not embedded; copying from package artifacts"
+            FOUND=$(find build/SourcePackages/artifacts -type d -name "GoogleCast.framework" -path "*ios-arm64*" ! -path "*simulator*" | head -1)
+            echo "Found: $FOUND"
+            test -n "$FOUND"
+            cp -R "$FOUND" "$APP/Frameworks/"
+          fi
+          # Same safety net for any other dynamic frameworks the Cast
+          # package depends on (e.g. Protobuf/GTMSessionFetcher if they
+          # ship dynamic in this version).
+          for FW in $(find build/SourcePackages/artifacts -type d -name "*.framework" -path "*ios-arm64*" ! -path "*simulator*" 2>/dev/null); do
+            NAME=$(basename "$FW")
+            if [ ! -d "$APP/Frameworks/$NAME" ]; then
+              echo "Copying missing framework: $NAME"
+              cp -R "$FW" "$APP/Frameworks/"
+            fi
+          done
+          echo "Embedded frameworks:"
+          ls -la "$APP/Frameworks" || true
+          # Ad-hoc sign nested frameworks first, then the app with
+          # entitlements (AltStore re-signs everything with Zach's free
+          # Apple ID, but a consistent signature lets it see and carry
+          # over the screen-recording entitlement).
+          for FW in "$APP"/Frameworks/*.framework; do
+            [ -d "$FW" ] && codesign --force --sign - --timestamp=none "$FW"
+          done
           codesign --force --sign - --timestamp=none \
             --entitlements App/ShadowCast.entitlements "$APP"
           echo "Entitlements embedded in the .app:"

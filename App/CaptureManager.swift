@@ -6,8 +6,9 @@ import Foundation
 import ScreenCaptureKit
 #endif
 
-/// Owns the mirroring session: ScreenCaptureKit capture (iOS 27), the local
-/// HLS stream server, and (from M2/M3) the encoder/muxer/Cast pipeline.
+/// Owns the mirroring session: ScreenCaptureKit capture (iOS 27), the
+/// encode/mux pipeline (M2), the local HLS stream server, and Cast
+/// playback control (M3).
 ///
 /// Everything ScreenCaptureKit-specific is wrapped in
 /// `#if canImport(ScreenCaptureKit)` because the iOS Simulator SDK may omit
@@ -43,6 +44,13 @@ final class CaptureManager: NSObject, ObservableObject {
         var frameWidth: Int = 0
         var frameHeight: Int = 0
         var startedAt: Date?
+        // M2 pipeline stats
+        var segmentsProduced: Int = 0
+        var segmentsBuffered: Int = 0
+        var encodedVideoFrames: Int = 0
+        var encodedAudioFrames: Int = 0
+        var encodedWidth: Int = 0
+        var encodedHeight: Int = 0
     }
 
     @Published private(set) var state: State = .idle
@@ -51,6 +59,12 @@ final class CaptureManager: NSObject, ObservableObject {
 
     let streamServer = StreamServer()
     let castManager = CastManager()
+    let pipeline = StreamPipeline()
+
+    /// True once we've told the Chromecast to load this mirroring
+    /// session's stream; reset on stop, on session end, and if the
+    /// load request fails (so the stats timer retries).
+    private var castLoadSent = false
 
     /// Thread-safe counters written from ScreenCaptureKit's sample queues.
     private let counter = SampleCounter()
@@ -66,6 +80,21 @@ final class CaptureManager: NSObject, ObservableObject {
     var isCapturing: Bool { state == .capturing }
     var isBusy: Bool { state == .presentingPicker || state == .stopping }
 
+    override init() {
+        super.init()
+        // HTTP server pulls playlist/segments from the muxer. Set once;
+        // providers are called on the server's network queue and the
+        // muxer is internally locked.
+        let muxer = pipeline.muxer
+        streamServer.playlistProvider = { muxer.playlist() }
+        streamServer.segmentProvider = { muxer.segment(sequence: $0) }
+        castManager.onLoadFailed = { [weak self] in
+            Task { @MainActor in
+                self?.castLoadSent = false
+            }
+        }
+    }
+
     // MARK: - Public control
 
     /// Start mirroring: bring the stream server up, then present the system
@@ -74,6 +103,8 @@ final class CaptureManager: NSObject, ObservableObject {
         guard state == .idle || isFailed else { return }
         counter.reset()
         stats = Stats()
+        castLoadSent = false
+        pipeline.start(preset: preset)
         streamServer.start()
         presentPicker()
     }
@@ -93,13 +124,17 @@ final class CaptureManager: NSObject, ObservableObject {
             if let streamToStop {
                 try? await streamToStop.stopCapture()
             }
+            pipeline.stop()
             streamServer.stop()
-            castManager.stop()
+            castManager.stopPlayback()
+            castLoadSent = false
             state = .idle
         }
         #else
+        pipeline.stop()
         streamServer.stop()
-        castManager.stop()
+        castManager.stopPlayback()
+        castLoadSent = false
         state = .idle
         #endif
     }
@@ -115,12 +150,14 @@ final class CaptureManager: NSObject, ObservableObject {
         #if canImport(ScreenCaptureKit)
         guard #available(iOS 27, *) else {
             state = .failed("ScreenCaptureKit requires iOS 27.")
+            pipeline.stop()
             streamServer.stop()
             return
         }
         let picker = SCContentSharingPicker.shared
         guard picker.isAvailable else {
             state = .failed("Screen capture is not available on this device.")
+            pipeline.stop()
             streamServer.stop()
             return
         }
@@ -135,6 +172,7 @@ final class CaptureManager: NSObject, ObservableObject {
         picker.present()
         #else
         state = .failed("ScreenCaptureKit is not in this build (Simulator SDK?). Run on a real iPhone.")
+        pipeline.stop()
         streamServer.stop()
         #endif
     }
@@ -161,6 +199,9 @@ final class CaptureManager: NSObject, ObservableObject {
         config.excludesCurrentProcessAudio = true
 
         let handler = SampleHandler(counter: counter)
+        let pipeline = self.pipeline
+        handler.onVideoSample = { pipeline.handleVideo($0) }
+        handler.onAudioSample = { pipeline.handleAudio($0) }
         let newStream = SCStream(filter: filter, configuration: config, delegate: handler)
         do {
             try newStream.addStreamOutput(
@@ -176,6 +217,7 @@ final class CaptureManager: NSObject, ObservableObject {
             }
         } catch {
             state = .failed("Could not attach stream outputs: \(error.localizedDescription)")
+            pipeline.stop()
             streamServer.stop()
             return
         }
@@ -194,14 +236,15 @@ final class CaptureManager: NSObject, ObservableObject {
             do {
                 try await newStream.startCapture()
                 state = .capturing
-                // M3: once segments are flowing, hand the stream URL to the
-                // Chromecast via castManager.load(streamURL:).
+                // Cast load happens from the stats timer once segments
+                // are flowing and a session is connected (either order).
             } catch {
                 // A missing-entitlements error here (SCStreamError -3803)
                 // would mean free-team signing stripped
                 // com.apple.developer.screen-recording. See README.
                 state = .failed("Capture failed to start: \(error.localizedDescription)")
                 stopStatsTimer()
+                pipeline.stop()
                 streamServer.stop()
             }
         }
@@ -238,6 +281,36 @@ final class CaptureManager: NSObject, ObservableObject {
         stats.microphoneBuffers = snap.microphoneBuffers
         stats.frameWidth = snap.frameWidth
         stats.frameHeight = snap.frameHeight
+
+        let pipelineStats = pipeline.stats
+        stats.segmentsProduced = pipelineStats.segmentsProduced
+        stats.segmentsBuffered = pipelineStats.segmentsBuffered
+        stats.encodedVideoFrames = pipelineStats.encodedVideoFrames
+        stats.encodedAudioFrames = pipelineStats.encodedAudioFrames
+        stats.encodedWidth = pipelineStats.encodedWidth
+        stats.encodedHeight = pipelineStats.encodedHeight
+
+        pipeline.tickSilenceFill()
+        maybeLoadCast()
+    }
+
+    /// Forgiving Cast flow, checked ~2x/second while capturing: once a
+    /// Cast session is connected AND at least 2 segments are buffered
+    /// AND we know our LAN stream URL, tell the TV to load it. Covers
+    /// both orders (Cast first or mirroring first). If the session
+    /// drops, castLoadSent resets so a reconnect reloads.
+    private func maybeLoadCast() {
+        guard state == .capturing else { return }
+        if !castManager.isConnected {
+            castLoadSent = false
+            return
+        }
+        guard !castLoadSent,
+              pipeline.muxer.segmentCount >= 2,
+              let url = streamServer.streamURL else { return }
+        if castManager.load(streamURL: url) {
+            castLoadSent = true
+        }
     }
 }
 
@@ -261,6 +334,7 @@ extension CaptureManager: SCContentSharingPickerObserver {
             // Only treat cancel as "back to idle" if we never started.
             if state == .presentingPicker {
                 state = .idle
+                pipeline.stop()
                 streamServer.stop()
             }
         }
@@ -269,6 +343,7 @@ extension CaptureManager: SCContentSharingPickerObserver {
     nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
         Task { @MainActor in
             state = .failed("Picker failed to start: \(error.localizedDescription)")
+            pipeline.stop()
             streamServer.stop()
         }
     }
@@ -327,15 +402,14 @@ final class SampleCounter {
 // MARK: - ScreenCaptureKit sample handler
 
 #if canImport(ScreenCaptureKit)
-/// Receives sample buffers from SCStream. M1 only counts them (proving
-/// capture works and measuring real frame size/fps). M2 forwards video
-/// buffers to VideoEncoder and audio buffers to AudioEncoder from here.
+/// Receives sample buffers from SCStream, counts them for the stats UI,
+/// and forwards video/audio buffers into the encode pipeline (M2).
 final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
     private let counter: SampleCounter
 
-    /// M2 hook: called on the video sample queue for each screen frame.
+    /// Called on the video sample queue for each screen frame.
     var onVideoSample: ((CMSampleBuffer) -> Void)?
-    /// M2 hook: called on the audio sample queue for each app-audio buffer.
+    /// Called on the audio sample queue for each app-audio buffer.
     var onAudioSample: ((CMSampleBuffer) -> Void)?
 
     init(counter: SampleCounter) {

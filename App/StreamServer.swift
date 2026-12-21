@@ -15,8 +15,8 @@ import Network
 ///   GET /status                 JSON diagnostics
 ///   GET /                       plain-text hello
 ///
-/// M1 serves a placeholder playlist (no segments yet — the muxer lands in
-/// M2). The server itself is real: NWListener, HTTP/1.1 responses,
+/// Playlist/segments come from the TSMuxer via the provider closures
+/// (wired in CaptureManager). NWListener, HTTP/1.1 responses,
 /// keep-alive off (Connection: close), request logging via NSLog.
 @MainActor
 final class StreamServer: ObservableObject {
@@ -28,7 +28,7 @@ final class StreamServer: ObservableObject {
     let port: UInt16
     let token: String
 
-    /// Segment/playlist provider, wired to the TSMuxer in M2.
+    /// Segment/playlist providers, wired to the TSMuxer.
     /// Called on the server's network queue; must be thread-safe.
     /// Set once before start(); nonisolated(unsafe) because the network
     /// queue reads them outside the main actor.
@@ -142,7 +142,8 @@ final class StreamServer: ObservableObject {
                                          noCache: true)
         } else if let sequence = segmentSequence(from: path) {
             if let segment = segmentProvider?(sequence) {
-                response = Self.httpResponse(status: "200 OK", contentType: "video/mp2t", body: segment)
+                response = Self.httpResponse(status: "200 OK", contentType: "video/mp2t",
+                                             body: segment, noCache: true)
             } else {
                 response = Self.httpResponse(status: "404 Not Found", contentType: "text/plain",
                                              body: Data("segment not available yet\n".utf8))
@@ -166,10 +167,10 @@ final class StreamServer: ObservableObject {
     }
 
     private nonisolated func statusJSON() -> String {
-        // Minimal diagnostics; expanded in M4 (bitrate, segment count,
-        // connected receiver, uptime).
+        let playlist = playlistProvider?() ?? ""
+        let segmentLines = playlist.split(separator: "\n").filter { $0.hasSuffix(".ts") }.count
         return """
-        {"app":"ShadowCast","streaming":\(segmentProvider != nil),"playlist":"/\(token)/live.m3u8"}
+        {"app":"ShadowCast","streaming":\(segmentProvider != nil),"segmentsInPlaylist":\(segmentLines),"playlist":"/\(token)/live.m3u8"}
         """
     }
 
@@ -194,8 +195,8 @@ final class StreamServer: ObservableObject {
         return data
     }
 
-    /// Placeholder until the muxer (M2) produces real segments. A player
-    /// will see a valid live playlist with nothing to play yet.
+    /// Fallback if no provider is wired: a valid live playlist with
+    /// nothing to play yet.
     private nonisolated static let placeholderPlaylist = """
     #EXTM3U
     #EXT-X-VERSION:6

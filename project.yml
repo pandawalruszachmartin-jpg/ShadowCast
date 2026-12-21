@@ -4,23 +4,21 @@
 # `xcodegen generate` on a cloud Mac and builds the result. To regenerate
 # locally on any Mac:  brew install xcodegen && xcodegen generate
 #
-# NOTE on the Cast SDK: Google now ships an official Swift Package
-# (https://github.com/googlecast/google-cast-ios-sdk, product
-# GoogleCastDynamic, 4.8.6+). It is deliberately NOT a dependency yet —
-# M1 is a compile check, and compile safety wins. CastManager.swift defines
-# the interface it will plug into at M3. When adding it, this file gets:
-#
-#   packages:
-#     GoogleCast:
-#       url: https://github.com/googlecast/google-cast-ios-sdk
-#       from: 4.8.6
-#   targets:
-#     ShadowCast:
-#       dependencies:
-#         - package: GoogleCast
-#           product: GoogleCastDynamic
+# Cast SDK (M3): Google's official Swift Package,
+# https://github.com/googlecast/google-cast-ios-sdk, product
+# GoogleCastDynamic (dynamic framework with assets; no extra linker
+# flags). Verified current 2026-12-21: latest 4.8.6, iOS 16+.
+# NOTE: XcodeGen + SPM dynamic frameworks can occasionally fail to
+# embed the framework into the .app (dyld "Library not loaded" at
+# launch). The Codemagic packaging step checks for
+# Frameworks/GoogleCast.framework and copies it in if missing.
 
 name: ShadowCast
+
+packages:
+  GoogleCast:
+    url: https://github.com/googlecast/google-cast-ios-sdk
+    from: 4.8.6
 
 options:
   bundleIdPrefix: com.zach
@@ -33,8 +31,8 @@ settings:
     SWIFT_VERSION: "5.0"
     IPHONEOS_DEPLOYMENT_TARGET: "27.0"
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
     # Signing is handled outside CI for now (TestFlight or sideloading).
     # The CI compile check passes CODE_SIGNING_ALLOWED=NO explicitly.
     CODE_SIGN_STYLE: Automatic
@@ -60,6 +58,9 @@ targets:
         CODE_SIGN_ENTITLEMENTS: App/ShadowCast.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: ""
         ENABLE_PREVIEWS: YES
+    dependencies:
+      - package: GoogleCast
+        product: GoogleCastDynamic
 
 schemes:
   ShadowCast:

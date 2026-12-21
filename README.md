@@ -2,18 +2,29 @@
 
 Mirror an iPhone's screen to a Chromecast on the same Wi-Fi. Personal-use
 app, built without a Mac: code is written on Windows/Linux, compiled on a
-cloud Mac (GitHub Actions), and installed via TestFlight or sideloading.
+cloud Mac (Codemagic), and sideloaded via AltStore with a free Apple ID.
 
 **Target hardware:** iPhone 14 (iOS 27.2.1) → Chromecast with Google TV 4K
 (model GZRNL). Design doc: `../DESIGN_MVP_PLAN.md`.
 
-**Status: M1 skeleton.** Capture (ScreenCaptureKit), live frame stats, and
-the local stream server are real. Encoding/HLS segments (M2) and Cast
-playback (M3) are interface stubs with implementation plans in the code.
+**Status: M2+M3 built, awaiting first on-TV test.** The full pipeline is
+real: ScreenCaptureKit capture → VideoToolbox H.264 + AAC-LC encode →
+hand-written MPEG-TS muxer (1 s HLS segments) → local HTTP server →
+Google Cast SDK loads the stream on the TV via the Default Media
+Receiver.
 
-M0 already passed: the GZRNL plays a live HLS stream served over plain HTTP
-from another device on the LAN via Google's Default Media Receiver
-(~6 s latency with 1 s segments; tuning is an open work item).
+Milestone history:
+- **M0 passed:** the GZRNL plays a live HLS stream served over plain HTTP
+  from another device on the LAN via the Default Media Receiver
+  (~6 s latency with 1 s segments; tuning is an open work item).
+- **M1 passed on-device (2026-12-21):** sideloaded via AltStore with a
+  free Apple ID; the system picker works, capture reaches Capturing,
+  fps flows while using other apps, background capture works. The
+  screen-recording entitlement survives free-team re-signing — no
+  $99/yr developer account needed.
+- **M2+M3:** encode/mux/serve + Cast integration (this build). The TS
+  muxer's packet logic was mirror-tested off-device in Python against
+  ffprobe/full decode (H.264 + AAC 48 kHz, aligned PTS).
 
 ## Architecture
 
@@ -21,11 +32,12 @@ from another device on the LAN via Google's Default Media Receiver
 iPhone (this app, iOS 27)
   ScreenCaptureKit ── full-display frames + app audio, in-process,
   │                   background modes: screen-capture, audio
-  ├─ VideoEncoder   VideoToolbox H.264, preset bitrate, 1 s keyframes (M2)
-  ├─ AudioEncoder   AAC-LC 128 kbps stereo 48 kHz (M2)
-  ├─ TSMuxer        hand-written MPEG-TS, 1 s HLS segments, ring buffer (M2)
-  ├─ StreamServer   NWListener HTTP server, /<token>/live.m3u8 (done)
-  └─ CastManager    Google Cast sender, Default Media Receiver (M3)
+  ├─ VideoEncoder   VideoToolbox H.264 High, preset bitrate, 1 s keyframes
+  ├─ AudioEncoder   AAC-LC 128 kbps stereo 48 kHz, silence-fill
+  ├─ StreamPipeline wires capture → encoders → muxer
+  ├─ TSMuxer        hand-written MPEG-TS, 1 s HLS segments, ring buffer (8)
+  ├─ StreamServer   NWListener HTTP server, /<token>/live.m3u8
+  └─ CastManager    Google Cast sender, Default Media Receiver
         │
         │  TV pulls http://<iphone-ip>:8765/<token>/live.m3u8
         ▼
@@ -43,74 +55,101 @@ Key choices:
   resolve `.local` names for media).
 - **XcodeGen** (`project.yml`) so the Xcode project is generated in CI —
   nobody needs a Mac to author it. The generated `.xcodeproj` is gitignored.
-- **Cast SDK not yet a dependency** (compile safety for the first check).
-  Verified for M3: official Swift Package
+- **Cast SDK via Swift Package**: official
   `https://github.com/googlecast/google-cast-ios-sdk`, product
-  `GoogleCastDynamic`, 4.8.6+. The exact `project.yml` block is commented
-  at the top of that file.
+  `GoogleCastDynamic`, from 4.8.6 (verified current 2026-12-21).
+  XcodeGen/SPM can occasionally link a dynamic framework without
+  embedding it; the Codemagic packaging step checks
+  `Frameworks/GoogleCast.framework` exists and copies it in if missing,
+  then ad-hoc signs nested frameworks before the app.
 
-## Get the compile check running (Windows, no Mac)
+## Build + install (Windows, no Mac)
 
-You need: a GitHub account, Git for Windows (https://git-scm.com), and this
-folder. macOS runner minutes are free on public repos and metered on
-private ones — a public repo is fine here (no secrets in the code), or use
-a private repo and watch the minutes.
+The working lane is **Codemagic** (GitHub's `xcode-27` runner pool is
+broken — jobs never get acquired). `codemagic.yaml` defines:
 
-1. On github.com, create a new repository named `ShadowCast`
-   (no README/.gitignore — this folder already has them).
-2. In PowerShell, from inside this `ShadowCast` folder:
+- **`ios-unsigned-ipa`** — runs automatically on push to `main`. Builds
+  Release unsigned, embeds/checks the Cast framework, ad-hoc signs with
+  the screen-recording entitlement, and produces `ShadowCast.ipa` as a
+  downloadable artifact.
+- **`ios-compile-check`** — manual-only duplicate compile (no IPA), so
+  pushes don't burn free minutes twice.
 
-```powershell
-git init
-git add .
-git commit -m "ShadowCast M1 skeleton + CI compile check"
-git branch -M main
-git remote add origin https://github.com/<your-username>/ShadowCast.git
-git push -u origin main
-```
+Install: download `ShadowCast.ipa` from the Codemagic build artifacts
+and sideload it with AltStore (see `SIDELOAD.md`). Free Apple ID limits
+apply: 7-day expiry (AltStore auto-refreshes when it can reach
+AltServer), max 3 sideloaded apps.
 
-3. On GitHub, open the **Actions** tab. The push triggers **iOS Build**;
-   you can also run it manually with **Run workflow** (`workflow_dispatch`).
-4. Green check = the app compiles against the real iOS 27 SDK on Xcode 27.
-   Red X = open the failed step; the full `build.log` is attached as a
-   downloadable artifact. Send the error text back for a fix.
+⚠️ **M3 watch item:** this is the first build with an embedded dynamic
+framework (GoogleCast). AltStore re-signs the whole bundle, frameworks
+included, so it *should* install and launch fine — but if the app
+crashes instantly on launch or AltStore errors during signing, that's
+the first suspect. Report the exact error.
 
-What M1 proves: the project generates, SwiftUI + ScreenCaptureKit +
-Network code compiles for a generic iOS device, and the Info.plist /
-entitlements are well-formed. It does **not** prove capture works on the
-phone — that needs a signed build installed on the iPhone (next section),
-and the Simulator can't test screen capture anyway.
+## On-TV test checklist (M2+M3)
+
+Phone and Chromecast on the same Wi-Fi, TV on.
+
+1. Open ShadowCast. You should see the Cast button (top right) and
+   "Cast: Not connected — tap the Cast button".
+2. Tap **Start Mirroring** → confirm the system screen-sharing picker
+   (full display; microphone off unless you want it).
+3. Status should reach **Capturing**. Watch the stats:
+   - *Encoded video* climbing (~30/s while the screen changes)
+   - *HLS segments* "made" climbing ~1/second after the first ~2 s
+   - *Encoded size* e.g. 720×1280-ish portrait (Balanced preset)
+4. Tap the **Cast button** → pick your TV. (First time, iOS may ask
+   for local-network permission — allow it. The Cast SDK may show an
+   explanatory sheet first.)
+5. Within a few seconds the TV should show your phone screen.
+   **Expect ~4–6 s of delay** (M0 measured ~6 s; that's the receiver's
+   HLS buffer, known and to be tuned later). Portrait phone screen =
+   pillarboxed (black bars on the sides) — normal.
+6. Try: scroll around, play a video with sound (audio should come from
+   the TV), rotate the phone (picture should follow within ~2 s),
+   leave ShadowCast and use another app (mirroring continues).
+7. Tap **Stop** in ShadowCast: TV playback should stop but stay
+   connected, so Start again reloads without re-picking the TV.
+   Disconnect fully via the Cast button dialog if you want the TV back.
+
+### If something's wrong, report this
+
+- **Black screen on TV but Cast says Playing:** note the stats values
+  (segments made, encoded frames) and whether audio plays.
+- **No audio:** was the source app actually playing sound? Note
+  *Encoded audio* count (it climbs even for silence — that's by design).
+- **Stutter/buffering:** note the preset; try Low. Note how far the
+  phone is from the router.
+- **App crashes on launch / AltStore signing error:** exact error text
+  (see the M3 watch item above — embedded framework is suspect #1).
+- **Compile error in Codemagic:** send the `error:` lines or the
+  `build.log` artifact.
+
+### Isolate phone vs TV with VLC
+
+While mirroring, the app shows a **Stream URL**
+(`http://<phone-ip>:8765/<token>/live.m3u8`). Open that URL in VLC on
+your PC (Media → Open Network Stream). If VLC shows your screen, the
+phone pipeline is good and the problem is Cast/TV-side. If VLC also
+fails, it's the phone pipeline — report the stats either way.
 
 ## Signing / install routes
 
-CI builds unsigned (`CODE_SIGNING_ALLOWED=NO`). Getting it on the phone:
+**Current route — free Apple ID + AltStore sideloading (proven in M1).**
+CI produces the IPA; AltStore signs it with a free Apple ID. The
+screen-recording entitlement (`com.apple.developer.screen-recording` in
+`App/ShadowCast.entitlements`) survived re-signing in the M1 spike.
+Limits: 7-day expiry with auto-refresh, max 3 sideloaded apps.
 
-**Route A — paid Apple Developer Program ($99/yr) + TestFlight (clean).**
-CI signs and uploads with an App Store Connect API key; install via
-TestFlight. 90-day builds, all entitlements provisioned properly. This is
-the reliable path.
-
-**Route B — free Apple ID + AltStore/SideStore sideloading.**
-CI produces an unsigned IPA; AltStore (AltServer on the Windows PC) or
-SideStore signs it with a free Apple ID. Limits: 7-day expiry with
-auto-refresh, max 3 sideloaded apps, and restricted entitlements may be
-stripped at sign time.
-
-⚠️ **The open question:** ScreenCaptureKit on iOS 27 requires the
-`com.apple.developer.screen-recording` entitlement (it's in
-`App/ShadowCast.entitlements`; Apple's sample calls for a signing team).
-Whether a free personal team can provision it is **unproven**. If sideloading
-strips it, capture fails at runtime with a missing-entitlements error and
-Route A becomes required, not optional. Worth one spike before paying.
+**Fallback — paid Apple Developer Program ($99/yr) + TestFlight.**
+Only needed if free signing breaks (e.g. the embedded Cast framework
+refuses to re-sign). 90-day builds, all entitlements provisioned.
 
 ## Next milestones
 
-- **M2 — Encode + mux + serve.** VideoToolbox H.264 + AAC, TS muxer,
-  real HLS segments from the phone. Validate by opening the stream URL
-  in VLC; 10-minute soak.
-- **M3 — Cast integration.** Add the Cast SDK package, Cast button,
-  load the live URL on the GZRNL, full start/stop flow, leave-the-app test.
-- **M4 — Audio sync + robustness.** A/V sync, rotation, stall recovery
+- **M2+M3 validation:** on-TV test above; 10-minute soak; rotation and
+  leave-the-app checks.
+- **M4 — Audio sync + robustness.** A/V sync pass, stall recovery
   (reload at live edge), Wi-Fi IP changes, error states. Latency tuning:
   0.5 s segments and/or custom receiver buffer settings vs the ~6 s M0
   baseline.
@@ -132,10 +171,11 @@ ShadowCast/
 │  ├─ CaptureManager.swift      ScreenCaptureKit picker/stream/stats
 │  ├─ QualityPreset.swift       Low/Balanced/High
 │  ├─ StreamServer.swift        NWListener HTTP HLS server
-│  ├─ VideoEncoder.swift        VideoToolbox H.264 (M2 stub)
-│  ├─ AudioEncoder.swift        AAC-LC (M2 stub)
-│  ├─ TSMuxer.swift             MPEG-TS/HLS segmenter (M2 stub)
-│  ├─ CastManager.swift         Google Cast sender (M3 stub)
+│  ├─ VideoEncoder.swift        VideoToolbox H.264 encoder
+│  ├─ AudioEncoder.swift        AAC-LC encoder + silence-fill
+│  ├─ StreamPipeline.swift      capture → encoders → muxer wiring
+│  ├─ TSMuxer.swift             MPEG-TS/HLS segmenter
+│  ├─ CastManager.swift         Google Cast sender + Cast button
 │  ├─ Info.plist                usage descriptions, Bonjour, bg modes
 │  └─ ShadowCast.entitlements   screen-recording entitlement
 └─ README.md

@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// M1 status UI: capture state, live frame stats, stream URL, preset picker,
-/// Start/Stop. Deliberately minimal and dark — diagnostics first, pretty later.
+/// Status UI: capture state, live frame/pipeline stats, Cast button,
+/// stream URL, preset picker, Start/Stop. Deliberately minimal and
+/// dark — diagnostics first, pretty later.
 struct ContentView: View {
     @EnvironmentObject private var capture: CaptureManager
 
@@ -25,13 +26,25 @@ struct ContentView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("ShadowCast")
-                .font(.largeTitle.bold())
-            Text("iPhone → Chromecast mirroring")
-                .font(.subheadline)
-                .foregroundColor(.gray)
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("ShadowCast")
+                    .font(.largeTitle.bold())
+                Text("iPhone → Chromecast mirroring · v\(appVersion)")
+                    .font(.subheadline)
+                    .foregroundColor(.gray)
+            }
+            Spacer()
+            // Framework Cast button: tap to pick the TV. Works before
+            // or after starting mirroring; playback auto-loads once
+            // both are ready.
+            CastButtonView()
+                .frame(width: 44, height: 44)
         }
+    }
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
     }
 
     private var statusCard: some View {
@@ -57,6 +70,10 @@ struct ContentView: View {
             statRow("Frame size", frameSizeText)
             statRow("Audio buffers", "\(capture.stats.audioBuffers)")
             statRow("Mic buffers", "\(capture.stats.microphoneBuffers)")
+            statRow("Encoded video", "\(capture.stats.encodedVideoFrames) frames")
+            statRow("Encoded size", encodedSizeText)
+            statRow("Encoded audio", "\(capture.stats.encodedAudioFrames) frames")
+            statRow("HLS segments", "\(capture.stats.segmentsProduced) made · \(capture.stats.segmentsBuffered) buffered")
             statRow("Stream server", capture.streamServer.isRunning ? "Running" : "Stopped")
             statRow("Cast", capture.castManager.state.label)
         }
@@ -77,6 +94,12 @@ struct ContentView: View {
     private var frameSizeText: String {
         let width = capture.stats.frameWidth
         let height = capture.stats.frameHeight
+        return (width > 0 && height > 0) ? "\(width)×\(height)" : "—"
+    }
+
+    private var encodedSizeText: String {
+        let width = capture.stats.encodedWidth
+        let height = capture.stats.encodedHeight
         return (width > 0 && height > 0) ? "\(width)×\(height)" : "—"
     }
 
@@ -158,7 +181,7 @@ struct ContentView: View {
     }
 
     private var footnote: some View {
-        Text("M1 skeleton: capture + stats + stream server. Encoding, HLS segments, and Cast playback land in M2/M3.")
+        Text("How to mirror: Start Mirroring → confirm the system picker → tap the Cast button (top right) and pick your TV. Picture appears in a few seconds; expect roughly 4–6 s of delay. Leaving the app is fine — mirroring keeps running.")
             .font(.caption2)
             .foregroundColor(.gray)
     }

@@ -5,28 +5,34 @@ import Foundation
 ///
 /// Hand-written on purpose: HLS-TS is the most compatible flavor for Cast
 /// receivers (proven in M0), and a minimal TS writer (PAT/PMT/PES, PCR,
-/// 90 kHz timestamps) is small, dependency-free, and unit-testable
-/// off-device against ffprobe/VLC. No FFmpeg in the app.
+/// 90 kHz timestamps) is small and dependency-free. No FFmpeg in the app.
 ///
-/// M2 implementation plan:
-///   - Accept encoded video/audio frames with host-clock timestamps,
-///     normalize to stream start, convert to 90 kHz TS time
-///   - Cut a segment every 1 s on a video keyframe; keep a ring buffer
-///     of the last ~6 segments in memory
-///   - Generate the live playlist (TARGETDURATION, MEDIA-SEQUENCE,
-///     INDEPENDENT-SEGMENTS, PROGRAM-DATE-TIME, DISCONTINUITY on
-///     rotation/encoder restart)
-///   - Serve playlist()/segment(sequence:) to StreamServer
+/// How it works:
+///   - VideoEncoder emits Annex B H.264 access units, AudioEncoder emits
+///     raw AAC-LC frames; both carry host-clock CMTime timestamps from
+///     ScreenCaptureKit, so they share one timeline.
+///   - The first video frame sets the clock origin. Timestamps become
+///     90 kHz TS time with a 1.4 s start offset (like ffmpeg) so nothing
+///     is ever negative and the receiver has decoder headroom.
+///   - Frames collect into the current segment; a keyframe at/after
+///     segmentStart + ~1 s closes the segment and opens the next.
+///     At close, frames are sorted by PTS and packetized (PAT, PMT, then
+///     PES packets), so small audio/video arrival skew doesn't matter.
+///   - Last ~8 segments live in a ring buffer; playlist() renders the
+///     live HLS playlist. Rotation/format changes close the segment and
+///     flag the next one with EXT-X-DISCONTINUITY.
 ///
-/// Thread safety: appends arrive on encoder queues, reads on the HTTP
-/// server queue. Everything is behind one lock; segments are immutable
-/// Data once cut.
+/// Thread safety: appends arrive on encoder/capture queues, reads on the
+/// HTTP server queue. Everything mutable is behind one lock; segments are
+/// immutable Data once cut. The static packet builders are pure functions
+/// (mirrored by an off-device Python test validated with ffprobe).
 final class TSMuxer {
 
     struct Segment {
         let sequence: Int
         let data: Data
         let duration: Double
+        let discontinuity: Bool
     }
 
     /// Segment length target. 1 s for the MVP; 0.5 s is a latency
@@ -34,32 +40,217 @@ final class TSMuxer {
     /// (M0 measured ~6 s end-to-end with 1 s segments).
     let segmentDuration: Double
 
+    // TS PIDs. PCR rides on the video PID.
+    static let patPID: UInt16 = 0x0000
+    static let pmtPID: UInt16 = 0x1000
+    static let videoPID: UInt16 = 0x0100
+    static let audioPID: UInt16 = 0x0101
+
+    /// Seconds added to every timestamp so the stream doesn't start at 0.
+    private static let startOffsetSeconds = 1.4
+
+    private struct Frame {
+        let isVideo: Bool
+        let pts90: Int64
+        let isKeyframe: Bool
+        /// PES payload: Annex B H.264 for video, ADTS-framed AAC for audio.
+        let payload: Data
+    }
+
     private let lock = NSLock()
     private var segments: [Segment] = []
     private var nextSequence = 0
-    private let maxSegments = 6
+    private var totalProduced = 0
+    private let maxSegments = 8
+
+    /// Host-clock seconds of the first video frame; nil until streaming.
+    private var originSeconds: Double?
+    private var currentFrames: [Frame] = []
+    private var currentSegmentStart90: Int64?
+    private var currentSegmentDiscontinuity = false
+    private var pendingDiscontinuity = false
+    /// Audio that arrived before a segment was open (pre-origin or during
+    /// a format-change gap). Merged into the next segment if not stale.
+    private var pendingAudio: [Frame] = []
+    private var pendingAudioRaw: [(ptsSeconds: Double, data: Data)] = []
+    private var lastVideoPTS90: Int64 = 0
+    private var continuity: [UInt16: UInt8] = [:]
 
     init(segmentDuration: Double = 1.0) {
         self.segmentDuration = segmentDuration
     }
 
-    // MARK: - Input (M2)
+    // MARK: - Input
 
     func appendVideo(_ frame: VideoEncoder.EncodedFrame) {
-        // TODO(M2): PES packetize, cut segment on keyframe boundaries.
-        _ = frame
+        let ptsSeconds = CMTimeGetSeconds(frame.presentationTime)
+        guard ptsSeconds.isFinite else { return }
+        lock.lock()
+        defer { lock.unlock() }
+
+        if originSeconds == nil {
+            originSeconds = ptsSeconds
+            // Convert any audio that beat the first video frame.
+            for raw in pendingAudioRaw {
+                if let pts90 = convert(raw.ptsSeconds), pts90 >= 0 {
+                    pendingAudio.append(Frame(isVideo: false, pts90: pts90,
+                                               isKeyframe: false,
+                                               payload: Self.adtsFrame(raw.data)))
+                }
+            }
+            pendingAudioRaw.removeAll()
+        }
+        guard let pts90 = convert(ptsSeconds), pts90 >= 0 else { return }
+        lastVideoPTS90 = pts90
+        let videoFrame = Frame(isVideo: true, pts90: pts90,
+                               isKeyframe: frame.isKeyframe, payload: frame.data)
+
+        if let start = currentSegmentStart90 {
+            let elapsed = Double(pts90 - start) / 90_000.0
+            if frame.isKeyframe && elapsed >= segmentDuration * 0.95 {
+                closeSegmentLocked(duration: elapsed)
+                openSegmentLocked(start90: pts90)
+                currentFrames.append(videoFrame)
+                return
+            }
+            currentFrames.append(videoFrame)
+        } else if frame.isKeyframe {
+            openSegmentLocked(start90: pts90)
+            currentFrames.append(videoFrame)
+        }
+        // Non-keyframes with no open segment are dropped: a segment must
+        // start with a keyframe or the receiver can't decode it.
     }
 
     func appendAudio(_ frame: AudioEncoder.EncodedFrame) {
-        // TODO(M2): PES packetize interleaved with video by PTS.
-        _ = frame
+        let ptsSeconds = CMTimeGetSeconds(frame.presentationTime)
+        guard ptsSeconds.isFinite else { return }
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard originSeconds != nil else {
+            // Hold briefly; converted when the first video frame lands.
+            if pendingAudioRaw.count < 200 {
+                pendingAudioRaw.append((ptsSeconds, frame.data))
+            }
+            return
+        }
+        guard let pts90 = convert(ptsSeconds), pts90 >= 0 else { return }
+        let audioFrame = Frame(isVideo: false, pts90: pts90, isKeyframe: false,
+                               payload: Self.adtsFrame(frame.data))
+        if currentSegmentStart90 != nil {
+            currentFrames.append(audioFrame)
+        } else if pendingAudio.count < 200 {
+            pendingAudio.append(audioFrame)
+        }
+    }
+
+    /// Format change (rotation / encoder restart): close the current
+    /// segment now and flag the next one as a discontinuity. Timestamps
+    /// keep running on the same clock; the tag tells the receiver the
+    /// format changed so it reinitializes its decoder.
+    func markDiscontinuity() {
+        lock.lock()
+        defer { lock.unlock() }
+        if let start = currentSegmentStart90, currentFrames.contains(where: { $0.isVideo }) {
+            let duration = max(0.1, Double(lastVideoPTS90 - start) / 90_000.0 + 1.0 / 30.0)
+            closeSegmentLocked(duration: duration)
+        } else {
+            currentFrames.removeAll()
+            currentSegmentStart90 = nil
+        }
+        pendingDiscontinuity = true
     }
 
     func reset() {
         lock.lock()
         segments.removeAll()
         nextSequence = 0
+        totalProduced = 0
+        originSeconds = nil
+        currentFrames.removeAll()
+        currentSegmentStart90 = nil
+        currentSegmentDiscontinuity = false
+        pendingDiscontinuity = false
+        pendingAudio.removeAll()
+        pendingAudioRaw.removeAll()
+        lastVideoPTS90 = 0
+        continuity.removeAll()
         lock.unlock()
+    }
+
+    // MARK: - Segment assembly (lock held)
+
+    private func convert(_ ptsSeconds: Double) -> Int64? {
+        guard let origin = originSeconds else { return nil }
+        let value = (ptsSeconds - origin + Self.startOffsetSeconds) * 90_000.0
+        guard value.isFinite, value > -9.0e15, value < 9.0e15 else { return nil }
+        return Int64(value.rounded())
+    }
+
+    private func openSegmentLocked(start90: Int64) {
+        currentSegmentStart90 = start90
+        currentSegmentDiscontinuity = pendingDiscontinuity
+        pendingDiscontinuity = false
+        currentFrames = []
+        // Merge pending audio that isn't stale relative to this segment
+        // (allow up to 0.5 s before the segment's first video frame;
+        // players handle slight audio lead fine).
+        for frame in pendingAudio where frame.pts90 >= start90 - 45_000 {
+            currentFrames.append(frame)
+        }
+        pendingAudio.removeAll()
+    }
+
+    private func closeSegmentLocked(duration: Double) {
+        let frames = currentFrames.sorted { a, b in
+            if a.pts90 != b.pts90 { return a.pts90 < b.pts90 }
+            return a.isVideo && !b.isVideo
+        }
+        var data = Data()
+        data.append(Self.patPacket(continuity: nextContinuity(Self.patPID)))
+        data.append(Self.pmtPacket(continuity: nextContinuity(Self.pmtPID)))
+        for frame in frames {
+            if frame.isVideo {
+                let pes = Self.pesHeader(streamID: 0xE0, payloadLength: frame.payload.count,
+                                         pts90: frame.pts90, dts90: frame.pts90)
+                var pesData = pes
+                pesData.append(frame.payload)
+                let (packets, cc) = Self.packetize(pid: Self.videoPID, pes: pesData,
+                                                   continuity: continuity[Self.videoPID] ?? 0,
+                                                   pcr90: frame.pts90,
+                                                   randomAccess: frame.isKeyframe)
+                continuity[Self.videoPID] = cc
+                data.append(packets)
+            } else {
+                let pes = Self.pesHeader(streamID: 0xC0, payloadLength: frame.payload.count,
+                                         pts90: frame.pts90, dts90: nil)
+                var pesData = pes
+                pesData.append(frame.payload)
+                let (packets, cc) = Self.packetize(pid: Self.audioPID, pes: pesData,
+                                                   continuity: continuity[Self.audioPID] ?? 0,
+                                                   pcr90: nil, randomAccess: false)
+                continuity[Self.audioPID] = cc
+                data.append(packets)
+            }
+        }
+        segments.append(Segment(sequence: nextSequence, data: data,
+                                duration: max(0.1, duration),
+                                discontinuity: currentSegmentDiscontinuity))
+        nextSequence += 1
+        totalProduced += 1
+        if segments.count > maxSegments {
+            segments.removeFirst(segments.count - maxSegments)
+        }
+        currentFrames = []
+        currentSegmentStart90 = nil
+        currentSegmentDiscontinuity = false
+    }
+
+    private func nextContinuity(_ pid: UInt16) -> UInt8 {
+        let cc = continuity[pid] ?? 0
+        continuity[pid] = (cc &+ 1) & 0x0F
+        return cc
     }
 
     // MARK: - Output (served by StreamServer)
@@ -69,14 +260,18 @@ final class TSMuxer {
         lock.lock()
         defer { lock.unlock() }
 
+        let maxDuration = segments.map { $0.duration }.max() ?? segmentDuration
         var lines = [
             "#EXTM3U",
             "#EXT-X-VERSION:6",
-            "#EXT-X-TARGETDURATION:\(Int(ceil(segmentDuration)))",
+            "#EXT-X-TARGETDURATION:\(max(1, Int(ceil(maxDuration))))",
             "#EXT-X-MEDIA-SEQUENCE:\(segments.first?.sequence ?? nextSequence)",
             "#EXT-X-INDEPENDENT-SEGMENTS",
         ]
         for segment in segments {
+            if segment.discontinuity {
+                lines.append("#EXT-X-DISCONTINUITY")
+            }
             lines.append(String(format: "#EXTINF:%.3f,", segment.duration))
             lines.append(String(format: "seg_%05d.ts", segment.sequence))
         }
@@ -95,5 +290,192 @@ final class TSMuxer {
         lock.lock()
         defer { lock.unlock() }
         return segments.count
+    }
+
+    var totalSegmentsProduced: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return totalProduced
+    }
+
+    // MARK: - Pure TS packet builders (mirrored by off-device tests)
+
+    /// MPEG CRC-32 (poly 0x04C11DB7, init 0xFFFFFFFF, no final XOR).
+    static func crc32(_ bytes: [UInt8]) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in bytes {
+            crc ^= UInt32(byte) << 24
+            for _ in 0..<8 {
+                crc = (crc & 0x8000_0000) != 0 ? (crc << 1) ^ 0x04C1_1DB7 : crc << 1
+            }
+        }
+        return crc
+    }
+
+    static func patPacket(continuity: UInt8) -> Data {
+        var section: [UInt8] = [
+            0x00,                   // table_id
+            0xB0, 0x0D,             // section_syntax_indicator + section_length 13
+            0x00, 0x01,             // transport_stream_id
+            0xC1,                   // reserved + version 0 + current_next
+            0x00, 0x00,             // section_number, last_section_number
+            0x00, 0x01,             // program_number 1
+            0xE0 | UInt8(pmtPID >> 8), UInt8(pmtPID & 0xFF),
+        ]
+        let crc = crc32(section)
+        section += [UInt8(crc >> 24), UInt8((crc >> 16) & 0xFF),
+                    UInt8((crc >> 8) & 0xFF), UInt8(crc & 0xFF)]
+        let payload: [UInt8] = [0x00] + section   // pointer_field + section
+        return packetize(pid: patPID, pes: Data(payload), continuity: continuity,
+                         pcr90: nil, randomAccess: false).data
+    }
+
+    static func pmtPacket(continuity: UInt8) -> Data {
+        var section: [UInt8] = [
+            0x02,                   // table_id
+            0xB0, 0x17,             // section_length 23
+            0x00, 0x01,             // program_number
+            0xC1, 0x00, 0x00,       // version/current, section numbers
+            0xE0 | UInt8(videoPID >> 8), UInt8(videoPID & 0xFF),  // PCR PID
+            0xF0, 0x00,             // program_info_length 0
+            0x1B,                   // H.264 video
+            0xE0 | UInt8(videoPID >> 8), UInt8(videoPID & 0xFF),
+            0xF0, 0x00,             // ES_info_length 0
+            0x0F,                   // AAC ADTS audio
+            0xE0 | UInt8(audioPID >> 8), UInt8(audioPID & 0xFF),
+            0xF0, 0x00,
+        ]
+        let crc = crc32(section)
+        section += [UInt8(crc >> 24), UInt8((crc >> 16) & 0xFF),
+                    UInt8((crc >> 8) & 0xFF), UInt8(crc & 0xFF)]
+        let payload: [UInt8] = [0x00] + section
+        return packetize(pid: pmtPID, pes: Data(payload), continuity: continuity,
+                         pcr90: nil, randomAccess: false).data
+    }
+
+    /// 33-bit PTS/DTS with marker bits. prefix: 0x2 = PTS only,
+    /// 0x3 = PTS (with DTS following), 0x1 = DTS.
+    static func encodeTimestamp(prefix: UInt8, value90: Int64) -> [UInt8] {
+        let v = UInt64(bitPattern: value90) & 0x1_FFFF_FFFF
+        return [
+            (prefix << 4) | UInt8((v >> 29) & 0x0E) | 0x01,
+            UInt8((v >> 22) & 0xFF),
+            UInt8((v >> 14) & 0xFE) | 0x01,
+            UInt8((v >> 7) & 0xFF),
+            UInt8((v << 1) & 0xFE) | 0x01,
+        ]
+    }
+
+    /// PES header (without payload). Video uses PES_packet_length 0
+    /// (allowed for video, avoids overflow on big keyframes); audio
+    /// carries its real length.
+    static func pesHeader(streamID: UInt8, payloadLength: Int,
+                          pts90: Int64, dts90: Int64?) -> Data {
+        let headerDataLength = dts90 != nil ? 10 : 5
+        var pesLength = 0
+        if streamID == 0xC0 {
+            pesLength = 3 + headerDataLength + payloadLength
+            if pesLength > 0xFFFF { pesLength = 0 }
+        }
+        var bytes: [UInt8] = [
+            0x00, 0x00, 0x01, streamID,
+            UInt8((pesLength >> 8) & 0xFF), UInt8(pesLength & 0xFF),
+            0x80,                                   // '10' marker, no scrambling
+            dts90 != nil ? 0xC0 : 0x80,             // PTS_DTS flags
+            UInt8(headerDataLength),
+        ]
+        bytes += encodeTimestamp(prefix: dts90 != nil ? 0x3 : 0x2, value90: pts90)
+        if let dts90 {
+            bytes += encodeTimestamp(prefix: 0x1, value90: dts90)
+        }
+        return Data(bytes)
+    }
+
+    /// ADTS header + raw AAC frame. AAC-LC, 48 kHz (sampling index 3),
+    /// stereo — matches AudioEncoder's fixed output format.
+    static func adtsFrame(_ aac: Data) -> Data {
+        let frameLength = aac.count + 7
+        let header: [UInt8] = [
+            0xFF, 0xF1,                             // sync, MPEG-4, no CRC
+            0x4C,                                   // profile LC, 48 kHz, chan hi
+            0x80 | UInt8((frameLength >> 11) & 0x03),
+            UInt8((frameLength >> 3) & 0xFF),
+            UInt8(((frameLength & 0x07) << 5) | 0x1F),
+            0xFC,                                   // fullness VBR, 1 raw block
+        ]
+        var data = Data(header)
+        data.append(aac)
+        return data
+    }
+
+    /// Split PES bytes into 188-byte TS packets. First packet carries
+    /// PUSI, optional PCR + random-access indicator; the last packet is
+    /// stuffed via its adaptation field. Returns packets + next CC.
+    static func packetize(pid: UInt16, pes: Data, continuity: UInt8,
+                          pcr90: Int64?, randomAccess: Bool) -> (data: Data, nextContinuity: UInt8) {
+        var out = Data()
+        var cc = continuity & 0x0F
+        var offset = 0
+        var first = true
+        let bytes = [UInt8](pes)
+
+        while first || offset < bytes.count {
+            let remaining = bytes.count - offset
+            let needsAdaptation = first && (pcr90 != nil || randomAccess)
+            var packet: [UInt8] = [0x47,
+                                   UInt8(pid >> 8) | (first ? 0x40 : 0x00),
+                                   UInt8(pid & 0xFF),
+                                   0]   // adaptation_field_control + CC, filled below
+
+            if remaining >= 184 && !needsAdaptation {
+                packet[3] = (1 << 4) | cc
+                packet += bytes[offset..<(offset + 184)]
+                offset += 184
+            } else {
+                // Adaptation field stuffs the rest of the packet.
+                // With PCR+flags the adaptation field needs >= 7 bytes
+                // after its length byte, capping payload at 176; without
+                // it, payload can fill all 183 bytes (afLength 0).
+                let maxPayload = needsAdaptation ? 176 : 183
+                let payloadCount = max(0, min(remaining, maxPayload))
+                // adaptation_field_length counts bytes after the length byte:
+                // total packet = 4 header + 1 + afLength + payload = 188
+                let afLength = 183 - payloadCount
+                packet[3] = (3 << 4) | cc
+                packet.append(UInt8(afLength))
+                if afLength > 0 {
+                    // PCR + random-access indicator ride only on the
+                    // first packet of the PES.
+                    var flags: UInt8 = 0
+                    if first && randomAccess { flags |= 0x40 }
+                    if first && pcr90 != nil { flags |= 0x10 }
+                    packet.append(flags)
+                    var stuffing = afLength - 1
+                    if first, let pcr90 {
+                        let base = UInt64(bitPattern: pcr90) & 0x1_FFFF_FFFF
+                        packet += [
+                            UInt8((base >> 25) & 0xFF),
+                            UInt8((base >> 17) & 0xFF),
+                            UInt8((base >> 9) & 0xFF),
+                            UInt8((base >> 1) & 0xFF),
+                            UInt8(((base & 0x01) << 7) | 0x7E),
+                            0x00,   // PCR extension 0
+                        ]
+                        stuffing -= 6
+                    }
+                    if stuffing > 0 {
+                        packet += [UInt8](repeating: 0xFF, count: stuffing)
+                    }
+                }
+                if payloadCount > 0 {
+                    packet += bytes[offset..<(offset + payloadCount)]
+                    offset += payloadCount
+                }
+            }
+            out.append(Data(packet))
+            cc = (cc &+ 1) & 0x0F
+            first = false
+        }
+        return (out, cc)
     }
 }
