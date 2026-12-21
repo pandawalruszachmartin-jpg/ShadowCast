@@ -37,3 +37,62 @@ workflows:
             | tee build.log
     artifacts:
       - build.log
+
+  ios-unsigned-ipa:
+    name: iOS unsigned IPA (sideload)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+    scripts:
+      - name: Show toolchain
+        script: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphone || true
+      - name: Install XcodeGen and generate project
+        script: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build unsigned .app (Release, generic iOS device)
+        script: |
+          set -o pipefail
+          xcodebuild build \
+            -project ShadowCast.xcodeproj \
+            -scheme ShadowCast \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            | tee build.log
+      - name: Ad-hoc sign with entitlements, package IPA
+        script: |
+          set -e
+          APP="build/Build/Products/Release-iphoneos/ShadowCast.app"
+          test -d "$APP"
+          # The build is unsigned, and re-signing tools (AltStore/SideStore)
+          # decide which entitlements to carry over by reading the signature
+          # they replace. An unsigned binary carries none, so the
+          # screen-recording request would be silently lost. Embed it with
+          # an ad-hoc signature (no certificate needed); AltStore strips
+          # this and re-signs with Zach's free Apple ID, but now it can see
+          # and request the entitlement.
+          codesign --force --sign - --timestamp=none \
+            --entitlements App/ShadowCast.entitlements "$APP"
+          echo "Entitlements embedded in the .app:"
+          codesign -d --entitlements :- "$APP" || true
+          rm -rf Payload ShadowCast.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry ShadowCast.ipa Payload
+          ls -lh ShadowCast.ipa
+    artifacts:
+      - ShadowCast.ipa
+      - build.log
