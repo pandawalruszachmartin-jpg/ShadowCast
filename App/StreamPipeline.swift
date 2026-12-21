@@ -54,7 +54,7 @@ final class StreamPipeline {
     /// on iOS 27.2.1). Tracker owned by CaptureManager.
     var orientationTracker: OrientationTracker?
     /// Manual escape hatch: .auto trusts signals, .portrait /
-    /// .landscape force it (landscape = rotate CW).
+    /// .landscape force it (landscape = rotate CCW, fix9).
     enum OrientationOverride: String, CaseIterable, Identifiable {
         case auto, portrait, landscape
         var id: String { rawValue }
@@ -223,6 +223,14 @@ final class StreamPipeline {
     /// Rotation to apply to make a frame upright.
     enum FrameRotation: Equatable {
         case none, clockwise90, counterClockwise90, rotate180
+        var label: String {
+            switch self {
+            case .none: return "none"
+            case .clockwise90: return "CW"
+            case .counterClockwise90: return "CCW"
+            case .rotate180: return "180"
+            }
+        }
     }
 
     /// Map the videoOrientation attachment to a rotation.
@@ -236,10 +244,11 @@ final class StreamPipeline {
     /// conventions agree that 1 = upright. The raw value is surfaced
     /// in stats so a wrong-direction result is one flip to fix.
     ///
-    /// Direction: landscapeRight (home indicator on the right, UI top
-    /// toward the phone's top edge which points left in the portrait
-    /// buffer) means content is rotated 90° CCW in the buffer, so
-    /// rotate CW to upright. landscapeLeft is the mirror.
+    /// Direction (fix9, flipped after on-device test): fix8's mapping
+    /// produced a horizontal but UPSIDE-DOWN picture, i.e. exactly
+    /// 180° off — the content sits the opposite way in the buffer
+    /// from what we assumed. landscapeRight now rotates CCW,
+    /// landscapeLeft CW.
     ///
     /// Dimension guard: if the buffer already has landscape
     /// dimensions, SCK has done the rotation for us — don't rotate
@@ -254,11 +263,11 @@ final class StreamPipeline {
         case 3, 6:
             return width >= height
                 ? (.none, "landscape-right (already landscape dims)")
-                : (.clockwise90, "landscape-right")
+                : (.counterClockwise90, "landscape-right")
         case 4, 8:
             return width >= height
                 ? (.none, "landscape-left (already landscape dims)")
-                : (.counterClockwise90, "landscape-left")
+                : (.clockwise90, "landscape-left")
         default:
             return (.none, "unknown")
         }
@@ -294,13 +303,14 @@ final class StreamPipeline {
         let bufferLandscape = width >= height
         func landscape(_ posture: OrientationTracker.Posture, _ source: String)
             -> (FrameRotation, String, String, Double, Double, String) {
-            // topEdgeLeft (phone CCW): content 90° CCW in buffer,
-            // rotate CW. topEdgeRight: mirror.
+            // fix9 flip: fix8 mapping was 180° off on-device
+            // (horizontal but upside down). topEdgeLeft now rotates
+            // CCW, topEdgeRight CW.
             if posture == .topEdgeRight {
-                return result(bufferLandscape ? .none : .counterClockwise90,
+                return result(bufferLandscape ? .none : .clockwise90,
                               "landscape-left", source)
             }
-            return result(bufferLandscape ? .none : .clockwise90,
+            return result(bufferLandscape ? .none : .counterClockwise90,
                           "landscape-right", source)
         }
 
@@ -311,8 +321,8 @@ final class StreamPipeline {
         case .portrait:
             return result(.none, "portrait", "manual")
         case .landscape:
-            return result(bufferLandscape ? .none : .clockwise90,
-                          "landscape-right", "manual")
+            return result(bufferLandscape ? .none : .counterClockwise90,
+                          "landscape", "manual")
         case .auto:
             break
         }
@@ -337,8 +347,8 @@ final class StreamPipeline {
             if let snap, snap.devicePosture.isLandscape {
                 return landscape(snap.devicePosture, source + "+device")
             }
-            // Aspect says landscape, direction unknown: default CW
-            // (topEdgeLeft is the common video hold); gravity in
+            // Aspect says landscape, direction unknown: default to
+            // the topEdgeLeft mapping (now CCW, fix9); gravity in
             // stats will show if it's backwards.
             return landscape(.topEdgeLeft, source)
         }
@@ -480,6 +490,8 @@ final class StreamPipeline {
         var gravityX: Double = 0
         var gravityY: Double = 0
         var contentRectLabel = "—"
+        // fix9: rotation actually applied to frames
+        var appliedRotation = "none"
     }
 
     var stats: Stats {
@@ -492,6 +504,7 @@ final class StreamPipeline {
         let gravityX = lastGravityX
         let gravityY = lastGravityY
         let contentRectLabel = lastContentRectLabel
+        let appliedRotation = lastRotation.label
         lock.unlock()
         return Stats(segmentsProduced: muxer.totalSegmentsProduced,
                      segmentsBuffered: muxer.segmentCount,
@@ -513,7 +526,8 @@ final class StreamPipeline {
                      orientationSource: orientationSource,
                      gravityX: gravityX,
                      gravityY: gravityY,
-                     contentRectLabel: contentRectLabel)
+                     contentRectLabel: contentRectLabel,
+                     appliedRotation: appliedRotation)
     }
 
     /// JSON fragment (no braces) for StreamServer's /status.
@@ -537,7 +551,8 @@ final class StreamPipeline {
             + "\"orientationSource\":\"\(s.orientationSource)\","
             + "\"gravityX\":\((s.gravityX * 100).rounded() / 100),"
             + "\"gravityY\":\((s.gravityY * 100).rounded() / 100),"
-            + "\"contentRect\":\"\(s.contentRectLabel)\""
+            + "\"contentRect\":\"\(s.contentRectLabel)\","
+            + "\"appliedRotation\":\"\(s.appliedRotation)\""
     }
 }
 

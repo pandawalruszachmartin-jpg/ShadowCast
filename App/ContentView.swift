@@ -138,7 +138,7 @@ struct ContentView: View {
     private var orientationText: String {
         let g = String(format: "g(%.2f, %.2f)",
                        capture.stats.gravityX, capture.stats.gravityY)
-        return "\(capture.stats.orientationLabel) · \(capture.stats.orientationSource) · \(g)"
+        return "\(capture.stats.orientationLabel) · \(capture.stats.orientationSource) · rot \(capture.stats.appliedRotation) · \(g)"
     }
 
     private var orientationPicker: some View {

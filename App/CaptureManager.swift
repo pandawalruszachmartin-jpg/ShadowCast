@@ -78,6 +78,7 @@ final class CaptureManager: NSObject, ObservableObject {
         var gravityX: Double = 0
         var gravityY: Double = 0
         var contentRectLabel: String = "—"
+        var appliedRotation: String = "none"
     }
 
     @Published private(set) var state: State = .idle
@@ -110,6 +111,14 @@ final class CaptureManager: NSObject, ObservableObject {
     /// backoff, onLoadFailed + the 0.5 s stats tick = reload loop,
     /// and every reload restarts receiver playback (picture jumps).
     private var castRetryAfter = Date.distantPast
+    /// fix9: aspect class (landscape?) of the stream as last loaded
+    /// on the receiver. The Default Media Receiver locks its display
+    /// aspect from the initial load: encoder switching to landscape
+    /// dims (1920×886 on High, confirmed on-device) still displayed
+    /// smashed into the portrait pillarbox. On aspect-class change
+    /// we reload the same URL so the receiver re-reads resolution.
+    private var castLoadedLandscape: Bool?
+    private var lastCastLoadAt = Date.distantPast
     private var lastRateSegments = 0
     private var lastRateAudioBuffers = 0
 
@@ -162,6 +171,7 @@ final class CaptureManager: NSObject, ObservableObject {
         stats = Stats()
         castLoadSent = false
         castRetryAfter = .distantPast
+        castLoadedLandscape = nil
         lastRateSegments = 0
         lastRateAudioBuffers = 0
         diagnostics.clear()
@@ -415,6 +425,7 @@ final class CaptureManager: NSObject, ObservableObject {
         stats.gravityX = pipelineStats.gravityX
         stats.gravityY = pipelineStats.gravityY
         stats.contentRectLabel = pipelineStats.contentRectLabel
+        stats.appliedRotation = pipelineStats.appliedRotation
         stats.castLoadCount = castManager.loadCount
         stats.lastCastError = castManager.lastLoadError
         diagnostics.recordCast(loadCount: castManager.loadCount,
@@ -438,7 +449,28 @@ final class CaptureManager: NSObject, ObservableObject {
         guard state == .capturing else { return }
         if !castManager.isConnected {
             castLoadSent = false
+            castLoadedLandscape = nil
             return
+        }
+        // fix9 aspect-change reload: encoded dims are the ground
+        // truth for what segments now contain. If the aspect class
+        // flipped since the receiver loaded, force a fresh load
+        // (same URL) after a short delay so at least one segment at
+        // the new dims + discontinuity is in the playlist. Debounce:
+        // at most one reload per 5 s (rapid flipping settles first);
+        // castRetryAfter doubles as the delay gate, and the existing
+        // onLoadFailed backoff (10 s) still applies on failure.
+        let encW = pipeline.stats.encodedWidth
+        let encH = pipeline.stats.encodedHeight
+        if castLoadSent, encW > 0, encH > 0,
+           let loadedLandscape = castLoadedLandscape,
+           (encW > encH) != loadedLandscape {
+            castLoadSent = false
+            let earliest = max(Date().addingTimeInterval(2),
+                               lastCastLoadAt.addingTimeInterval(5))
+            if earliest > castRetryAfter { castRetryAfter = earliest }
+            NSLog("ShadowCast: aspect class changed (encoded %dx%d), reloading Cast",
+                  encW, encH)
         }
         guard !castLoadSent,
               Date() >= castRetryAfter,
@@ -446,6 +478,10 @@ final class CaptureManager: NSObject, ObservableObject {
               let url = streamServer.streamURL else { return }
         if castManager.load(streamURL: url) {
             castLoadSent = true
+            lastCastLoadAt = Date()
+            if encW > 0, encH > 0 {
+                castLoadedLandscape = encW > encH
+            }
         }
     }
 }
