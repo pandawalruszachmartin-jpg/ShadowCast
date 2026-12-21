@@ -215,6 +215,10 @@ final class StreamPipeline {
         // fix5 diagnostics
         var discontinuityCount = 0
         var lastSegmentDuration: Double = 0
+        // fix6 encoder diagnostics
+        var encoderMode = "none"
+        var encoderResets = 0
+        var lastEncodeError: Int32 = 0
     }
 
     var stats: Stats {
@@ -233,7 +237,10 @@ final class StreamPipeline {
                      lastSegmentAgeSeconds: muxer.lastSegmentAgeSeconds,
                      mediaSequence: muxer.mediaSequence,
                      discontinuityCount: muxer.discontinuityCount,
-                     lastSegmentDuration: muxer.lastEXTINF)
+                     lastSegmentDuration: muxer.lastEXTINF,
+                     encoderMode: video.mode,
+                     encoderResets: video.resets,
+                     lastEncodeError: video.lastError)
     }
 
     /// JSON fragment (no braces) for StreamServer's /status.
@@ -249,6 +256,8 @@ final class StreamPipeline {
             + "\"repeatFrames\":\(s.repeatFrames),"
             + "\"discontinuityCount\":\(s.discontinuityCount),"
             + "\"lastSegmentDuration\":\((s.lastSegmentDuration * 100).rounded() / 100),"
-            + "\"encodedAudioFrames\":\(s.encodedAudioFrames)"
+            + "\"encodedAudioFrames\":\(s.encodedAudioFrames),"
+            + "\"encoderMode\":\"\(s.encoderMode)\",\"encoderResets\":\(s.encoderResets),"
+            + "\"lastEncodeError\":\(s.lastEncodeError)"
     }
 }

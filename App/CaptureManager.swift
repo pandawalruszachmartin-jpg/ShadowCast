@@ -66,6 +66,10 @@ final class CaptureManager: NSObject, ObservableObject {
         var castLoadCount: Int = 0
         var lastCastError: String?
         var keepAlivePlaying: Bool = false
+        // fix6 encoder diagnostics
+        var encoderMode: String = "none"
+        var encoderResets: Int = 0
+        var lastEncodeError: Int32 = 0
     }
 
     @Published private(set) var state: State = .idle
@@ -379,6 +383,9 @@ final class CaptureManager: NSObject, ObservableObject {
         stats.lastStreamError = diagnostics.lastStreamError
         stats.discontinuityCount = pipelineStats.discontinuityCount
         stats.lastSegmentDuration = pipelineStats.lastSegmentDuration
+        stats.encoderMode = pipelineStats.encoderMode
+        stats.encoderResets = pipelineStats.encoderResets
+        stats.lastEncodeError = pipelineStats.lastEncodeError
         stats.castLoadCount = castManager.loadCount
         stats.lastCastError = castManager.lastLoadError
         diagnostics.recordCast(loadCount: castManager.loadCount,

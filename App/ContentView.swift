@@ -72,6 +72,7 @@ struct ContentView: View {
             statRow("Mic buffers", "\(capture.stats.microphoneBuffers)")
             statRow("Encoded video", "\(capture.stats.encodedVideoFrames) frames")
             statRow("Encoded size", encodedSizeText)
+            statRow("Encoder", encoderText)
             statRow("Encoded audio", "\(capture.stats.encodedAudioFrames) frames")
             statRow("HLS segments", "\(capture.stats.segmentsProduced) made · \(capture.stats.segmentsBuffered) buffered")
             statRow("Segment rate", String(format: "%.2f /s", capture.stats.segmentRatePerSecond))
@@ -121,6 +122,14 @@ struct ContentView: View {
         case .failed: return .red
         case .idle: return .gray
         }
+    }
+
+    private var encoderText: String {
+        var text = "\(capture.stats.encoderMode) · resets \(capture.stats.encoderResets)"
+        if capture.stats.lastEncodeError != 0 {
+            text += " · err \(capture.stats.lastEncodeError)"
+        }
+        return text
     }
 
     private var keepAliveText: String {

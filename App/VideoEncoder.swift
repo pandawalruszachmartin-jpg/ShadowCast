@@ -2,7 +2,19 @@ import CoreMedia
 import Foundation
 import VideoToolbox
 
-/// H.264 hardware encoder (M2).
+/// H.264 encoder (M2; fix6: forced software + self-healing).
+///
+/// fix6: iOS invalidates *hardware* VTCompressionSessions when the app
+/// backgrounds (kVTInvalidSessionErr -12903; documented WebRTC/ffmpeg
+/// behavior). Capture kept delivering 60 fps in other apps but encoded
+/// frames stopped dead and never resumed — the session was invalid
+/// and the framesInFlight guard dropped everything forever. So:
+/// - Sessions are created with hardware acceleration disabled
+///   (software encoder survives backgrounding), falling back to the
+///   default spec only if software creation fails.
+/// - Any encode/callback error, or a >2 s callback stall with frames
+///   in flight, tears the session down; the next frame recreates it
+///   with a forced keyframe. Healing is throttled to ~1/sec.
 ///
 /// - VTCompressionSession, H.264 High profile, real-time mode, no
 ///   B-frames (AllowFrameReordering = false) so PTS == DTS and latency
@@ -49,6 +61,16 @@ final class VideoEncoder {
     private var encodedCount = 0
     private var droppedCount = 0
     private var running = false
+    // fix6 diagnostics / self-healing state
+    /// "software", "hardware-fallback", or "none" before first session.
+    private var encoderMode = "none"
+    private var sessionResetCount = 0
+    private var lastEncodeError: OSStatus = noErr
+    private var lastCallbackTime = Date()
+    private var lastHealTime = Date.distantPast
+    /// After a heal, session recreation waits until this time
+    /// (throttles recreation to ~1/sec if errors persist).
+    private var recreateNotBefore = Date.distantPast
 
     /// Called on the encoder callback queue for each encoded frame.
     var onEncodedFrame: ((EncodedFrame) -> Void)?
@@ -71,6 +93,12 @@ final class VideoEncoder {
         lastKeyframePTS = nil
         encodedCount = 0
         droppedCount = 0
+        encoderMode = "none"
+        sessionResetCount = 0
+        lastEncodeError = noErr
+        lastCallbackTime = Date()
+        lastHealTime = .distantPast
+        recreateNotBefore = .distantPast
         lock.unlock()
     }
 
@@ -90,10 +118,32 @@ final class VideoEncoder {
         }
     }
 
-    var stats: (encoded: Int, dropped: Int, width: Int, height: Int) {
+    var stats: (encoded: Int, dropped: Int, width: Int, height: Int,
+                mode: String, resets: Int, lastError: Int32) {
         lock.lock()
         defer { lock.unlock() }
-        return (encodedCount, droppedCount, sessionWidth, sessionHeight)
+        return (encodedCount, droppedCount, sessionWidth, sessionHeight,
+                encoderMode, sessionResetCount, lastEncodeError)
+    }
+
+    /// fix6: tear down a broken/stalled session so the next frame
+    /// recreates it (forced keyframe via lastKeyframePTS = nil).
+    /// Lock must be held. Recreation is throttled to ~1/sec: if heals
+    /// come faster than that, encode() drops frames until the
+    /// cooldown expires instead of spinning session creation.
+    private func healSessionLocked(reason: String) {
+        let now = Date()
+        teardownSessionLocked()
+        lastEncodedPTS = nil
+        lastKeyframePTS = nil
+        sessionResetCount += 1
+        if now.timeIntervalSince(lastHealTime) < 1.0 {
+            recreateNotBefore = now.addingTimeInterval(1.0)
+        }
+        lastHealTime = now
+        lastCallbackTime = now
+        NSLog("ShadowCast: encoder session reset (%@), total %d",
+              reason, sessionResetCount)
     }
 
     // MARK: - Encoding (video sample queue)
@@ -123,6 +173,16 @@ final class VideoEncoder {
         }
         let currentPreset = preset
 
+        // fix6 watchdog: frames in flight but no callback for >2 s =
+        // stalled/invalidated session (the backgrounding failure mode
+        // where EncodeFrame "succeeds" but output never arrives).
+        // Reset and fall through so this frame encodes on a fresh
+        // session instead of being dropped by the backlog guard.
+        if framesInFlight > 6,
+           Date().timeIntervalSince(lastCallbackTime) > 2.0 {
+            healSessionLocked(reason: "callback stall")
+        }
+
         // Throttle to preset fps; drop, never queue.
         if let last = lastEncodedPTS {
             let delta = CMTimeGetSeconds(CMTimeSubtract(pts, last))
@@ -144,6 +204,12 @@ final class VideoEncoder {
                                   maxWidth: currentPreset.maxWidth,
                                   maxHeight: currentPreset.maxHeight)
         var formatChanged = false
+        if session == nil, Date() < recreateNotBefore {
+            // fix6 heal cooldown: drop rather than recreate >1/sec.
+            droppedCount += 1
+            lock.unlock()
+            return
+        }
         if session == nil || fitted.width != sessionWidth || fitted.height != sessionHeight {
             formatChanged = session != nil
             teardownSessionLocked()
@@ -193,8 +259,17 @@ final class VideoEncoder {
         if status != noErr {
             refCon.release()
             lock.lock()
-            framesInFlight = max(0, framesInFlight - 1)
             droppedCount += 1
+            lastEncodeError = status
+            // fix6: -12903 (kVTInvalidSessionErr) after backgrounding,
+            // or any encode error — session is unusable; heal so the
+            // next frame recreates it. Only if this frame's session is
+            // still the current one.
+            if gen == generation, running {
+                healSessionLocked(reason: "encode error \(status)")
+            } else {
+                framesInFlight = max(0, framesInFlight - 1)
+            }
             lock.unlock()
         }
     }
@@ -227,21 +302,63 @@ final class VideoEncoder {
     }
 
     private func makeSession(width: Int, height: Int, preset: QualityPreset) -> VTCompressionSession? {
-        var newSession: VTCompressionSession?
-        let status = VTCompressionSessionCreate(
-            allocator: nil,
-            width: Int32(width),
-            height: Int32(height),
-            codecType: kCMVideoCodecType_H264,
-            encoderSpecification: nil,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: videoEncoderOutputCallback,
-            refcon: Unmanaged.passUnretained(self).toOpaque(),
-            compressionSessionOut: &newSession)
-        guard status == noErr, let created = newSession else {
+        // fix6: force the software encoder. Hardware sessions are
+        // invalidated by iOS on backgrounding (-12903); software
+        // encoding keeps working while the app is backgrounded.
+        // EnableHardwareAccelerated=false forbids the hardware
+        // encoder. (RequireHardwareAccelerated is deliberately NOT
+        // set: per the VT headers, setting it implies Enable and
+        // makes the Enable key a no-op.)
+        let softwareSpec: CFDictionary = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String:
+                NSNumber(value: false),
+        ] as CFDictionary
+
+        func create(spec: CFDictionary?) -> (OSStatus, VTCompressionSession?) {
+            var newSession: VTCompressionSession?
+            let status = VTCompressionSessionCreate(
+                allocator: nil,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: spec,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: videoEncoderOutputCallback,
+                refcon: Unmanaged.passUnretained(self).toOpaque(),
+                compressionSessionOut: &newSession)
+            return (status, newSession)
+        }
+
+        var (status, createdSession) = create(spec: softwareSpec)
+        if status == noErr, createdSession != nil {
+            encoderMode = "software"
+        } else {
+            // Software creation failed (unexpected) — fall back to the
+            // default spec so mirroring still works in foreground;
+            // self-healing covers background invalidation.
+            NSLog("ShadowCast: software VTCompressionSessionCreate failed: %d, falling back", status)
+            (status, createdSession) = create(spec: nil)
+            if status == noErr, createdSession != nil {
+                encoderMode = "hardware-fallback"
+            }
+        }
+        guard status == noErr, let created = createdSession else {
             NSLog("ShadowCast: VTCompressionSessionCreate failed: %d", status)
+            lastEncodeError = status
             return nil
+        }
+        // Verify what VT actually selected; if hardware snuck in
+        // despite the spec, say so in stats (backgrounding will
+        // invalidate it and self-healing becomes the only defense).
+        var usingHardware: CFTypeRef?
+        if VTSessionCopyProperty(
+            created,
+            key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+            allocator: nil,
+            valueOut: &usingHardware) == noErr,
+           let flag = usingHardware as? NSNumber, flag.boolValue {
+            encoderMode = "hardware"
         }
 
         func setProperty(_ key: CFString, _ value: CFTypeRef) {
@@ -282,7 +399,14 @@ final class VideoEncoder {
                                    generation gen: Int) {
         lock.lock()
         framesInFlight = max(0, framesInFlight - 1)
+        lastCallbackTime = Date()
         let stale = gen != generation || !running
+        if !stale, status != noErr {
+            // fix6: callback-reported encode failure (e.g. -12903
+            // invalid session after backgrounding) — heal.
+            lastEncodeError = status
+            healSessionLocked(reason: "callback error \(status)")
+        }
         lock.unlock()
         guard !stale, status == noErr, let sampleBuffer,
               CMSampleBufferDataIsReady(sampleBuffer) else {
