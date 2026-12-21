@@ -45,7 +45,28 @@ final class StreamPipeline {
     // rotation is what we apply to make the frame upright.
     private var lastOrientationRawValue = -1
     private var lastOrientationLabel = "unknown"
+    private var lastOrientationSource = "none"
+    private var lastGravityX: Double = 0
+    private var lastGravityY: Double = 0
+    private var lastContentRectLabel = "—"
     private var lastRotation: FrameRotation = .none
+    /// fix8: layered orientation signals (attachment not delivered
+    /// on iOS 27.2.1). Tracker owned by CaptureManager.
+    var orientationTracker: OrientationTracker?
+    /// Manual escape hatch: .auto trusts signals, .portrait /
+    /// .landscape force it (landscape = rotate CW).
+    enum OrientationOverride: String, CaseIterable, Identifiable {
+        case auto, portrait, landscape
+        var id: String { rawValue }
+        var displayName: String { rawValue.capitalized }
+    }
+    private var orientationOverride: OrientationOverride = .auto
+
+    func setOrientationOverride(_ override: OrientationOverride) {
+        lock.lock()
+        orientationOverride = override
+        lock.unlock()
+    }
     /// Pipeline-side 30 fps pre-throttle so rotation (CPU transpose of
     /// a ~3 MP frame) only runs on frames the encoder will accept,
     /// not on all 60 fps capture delivers.
@@ -84,6 +105,10 @@ final class StreamPipeline {
         repeatFrameCount = 0
         lastOrientationRawValue = -1
         lastOrientationLabel = "unknown"
+        lastOrientationSource = "none"
+        lastGravityX = 0
+        lastGravityY = 0
+        lastContentRectLabel = "—"
         lastRotation = .none
         lastForwardedPTSSeconds = nil
         presetFramesPerSecond = preset.framesPerSecond
@@ -116,7 +141,17 @@ final class StreamPipeline {
     /// (observed: TV picture rotated inside a portrait frame), so we
     /// rotate to upright on CPU before encoding. No GPU/Metal —
     /// background-safe, like the software encoder (fix6).
-    func handleVideo(_ sampleBuffer: CMSampleBuffer, orientationRawValue: Int = -1) {
+    /// Per-frame attachment info extracted by SampleHandler.
+    struct FrameInfo {
+        var orientationRawValue: Int = -1
+        var contentRectWidth: Double = 0
+        var contentRectHeight: Double = 0
+        var screenRectWidth: Double = 0
+        var screenRectHeight: Double = 0
+    }
+
+    func handleVideo(_ sampleBuffer: CMSampleBuffer, frameInfo: FrameInfo = FrameInfo()) {
+        let orientationRawValue = frameInfo.orientationRawValue
         let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
         guard pts.isFinite,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
@@ -125,8 +160,8 @@ final class StreamPipeline {
         }
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
-        let interpreted = Self.interpretOrientation(rawValue: orientationRawValue,
-                                                   width: width, height: height)
+        let interpreted = resolveOrientation(frameInfo: frameInfo,
+                                             width: width, height: height)
 
         lock.lock()
         if firstVideoPTSSeconds == nil { firstVideoPTSSeconds = pts }
@@ -139,6 +174,10 @@ final class StreamPipeline {
         let rotationChanged = interpreted.rotation != lastRotation
         lastOrientationRawValue = orientationRawValue
         lastOrientationLabel = interpreted.label
+        lastOrientationSource = interpreted.source
+        lastGravityX = interpreted.gravityX
+        lastGravityY = interpreted.gravityY
+        lastContentRectLabel = interpreted.contentRectLabel
         lastRotation = interpreted.rotation
         // Anchor frame-repeat on every real frame (even throttled
         // ones) so repeat never fires while capture is flowing.
@@ -223,6 +262,108 @@ final class StreamPipeline {
         default:
             return (.none, "unknown")
         }
+    }
+
+    /// fix8 layered resolution. Priority: manual override >
+    /// videoOrientation attachment (absent on iOS 27.2.1, kept in
+    /// case) > contentRect/screenRect landscape aspect (direction
+    /// from motion/device) > CoreMotion gravity > UIDevice.
+    /// A portrait contentRect aspect is NOT a veto: it may simply
+    /// mirror the portrait buffer while sideways, which is exactly
+    /// the failure we're routing around.
+    private func resolveOrientation(frameInfo: FrameInfo, width: Int, height: Int)
+        -> (rotation: FrameRotation, label: String, source: String,
+            gravityX: Double, gravityY: Double, contentRectLabel: String) {
+        let snap = orientationTracker?.snapshot
+        let gx = snap?.gravityX ?? 0
+        let gy = snap?.gravityY ?? 0
+        let contentLabel: String
+        if frameInfo.contentRectWidth > 0 {
+            contentLabel = "\(Int(frameInfo.contentRectWidth))×\(Int(frameInfo.contentRectHeight))"
+        } else if frameInfo.screenRectWidth > 0 {
+            contentLabel = "screen \(Int(frameInfo.screenRectWidth))×\(Int(frameInfo.screenRectHeight))"
+        } else {
+            contentLabel = "—"
+        }
+        func result(_ rotation: FrameRotation, _ label: String, _ source: String)
+            -> (FrameRotation, String, String, Double, Double, String) {
+            (rotation, label, source, gx, gy, contentLabel)
+        }
+        // Dimension guard shared by all landscape paths: buffer
+        // already landscape => SCK rotated for us, don't re-rotate.
+        let bufferLandscape = width >= height
+        func landscape(_ posture: OrientationTracker.Posture, _ source: String)
+            -> (FrameRotation, String, String, Double, Double, String) {
+            // topEdgeLeft (phone CCW): content 90° CCW in buffer,
+            // rotate CW. topEdgeRight: mirror.
+            if posture == .topEdgeRight {
+                return result(bufferLandscape ? .none : .counterClockwise90,
+                              "landscape-left", source)
+            }
+            return result(bufferLandscape ? .none : .clockwise90,
+                          "landscape-right", source)
+        }
+
+        lock.lock()
+        let override = orientationOverride
+        lock.unlock()
+        switch override {
+        case .portrait:
+            return result(.none, "portrait", "manual")
+        case .landscape:
+            return result(bufferLandscape ? .none : .clockwise90,
+                          "landscape-right", "manual")
+        case .auto:
+            break
+        }
+
+        if frameInfo.orientationRawValue >= 1 {
+            let att = Self.interpretOrientation(rawValue: frameInfo.orientationRawValue,
+                                                width: width, height: height)
+            if att.label != "unknown" {
+                return result(att.rotation, att.label, "attachment")
+            }
+        }
+
+        let contentLandscape = frameInfo.contentRectWidth > frameInfo.contentRectHeight * 1.1
+            && frameInfo.contentRectHeight > 0
+        let screenLandscape = frameInfo.screenRectWidth > frameInfo.screenRectHeight * 1.1
+            && frameInfo.screenRectHeight > 0
+        if (contentLandscape || screenLandscape) && !bufferLandscape {
+            let source = contentLandscape ? "contentRect" : "screenRect"
+            if let snap, snap.motionPosture.isLandscape {
+                return landscape(snap.motionPosture, source + "+motion")
+            }
+            if let snap, snap.devicePosture.isLandscape {
+                return landscape(snap.devicePosture, source + "+device")
+            }
+            // Aspect says landscape, direction unknown: default CW
+            // (topEdgeLeft is the common video hold); gravity in
+            // stats will show if it's backwards.
+            return landscape(.topEdgeLeft, source)
+        }
+
+        if let snap, snap.motionPosture != .unknown {
+            let stale = snap.motionAgeSeconds > 3
+            let source = stale ? "motion-stale" : "motion"
+            switch snap.motionPosture {
+            case .portrait: return result(.none, "portrait", source)
+            case .upsideDown: return result(.rotate180, "upside-down", source)
+            case .topEdgeLeft, .topEdgeRight:
+                return landscape(snap.motionPosture, source)
+            case .unknown: break
+            }
+        }
+        if let snap, snap.devicePosture != .unknown {
+            switch snap.devicePosture {
+            case .portrait: return result(.none, "portrait", "device")
+            case .upsideDown: return result(.rotate180, "upside-down", "device")
+            case .topEdgeLeft, .topEdgeRight:
+                return landscape(snap.devicePosture, "device")
+            case .unknown: break
+            }
+        }
+        return result(.none, "unknown", "none")
     }
 
     func handleAudio(_ sampleBuffer: CMSampleBuffer) {
@@ -335,6 +476,10 @@ final class StreamPipeline {
         // fix7 orientation diagnostics
         var orientationRawValue = -1
         var orientationLabel = "unknown"
+        var orientationSource = "none"
+        var gravityX: Double = 0
+        var gravityY: Double = 0
+        var contentRectLabel = "—"
     }
 
     var stats: Stats {
@@ -343,6 +488,10 @@ final class StreamPipeline {
         let repeats = repeatFrameCount
         let orientationRaw = lastOrientationRawValue
         let orientationLabel = lastOrientationLabel
+        let orientationSource = lastOrientationSource
+        let gravityX = lastGravityX
+        let gravityY = lastGravityY
+        let contentRectLabel = lastContentRectLabel
         lock.unlock()
         return Stats(segmentsProduced: muxer.totalSegmentsProduced,
                      segmentsBuffered: muxer.segmentCount,
@@ -360,7 +509,11 @@ final class StreamPipeline {
                      encoderResets: video.resets,
                      lastEncodeError: video.lastError,
                      orientationRawValue: orientationRaw,
-                     orientationLabel: orientationLabel)
+                     orientationLabel: orientationLabel,
+                     orientationSource: orientationSource,
+                     gravityX: gravityX,
+                     gravityY: gravityY,
+                     contentRectLabel: contentRectLabel)
     }
 
     /// JSON fragment (no braces) for StreamServer's /status.
@@ -380,7 +533,11 @@ final class StreamPipeline {
             + "\"encoderMode\":\"\(s.encoderMode)\",\"encoderResets\":\(s.encoderResets),"
             + "\"lastEncodeError\":\(s.lastEncodeError),"
             + "\"orientationRawValue\":\(s.orientationRawValue),"
-            + "\"orientation\":\"\(s.orientationLabel)\""
+            + "\"orientation\":\"\(s.orientationLabel)\","
+            + "\"orientationSource\":\"\(s.orientationSource)\","
+            + "\"gravityX\":\((s.gravityX * 100).rounded() / 100),"
+            + "\"gravityY\":\((s.gravityY * 100).rounded() / 100),"
+            + "\"contentRect\":\"\(s.contentRectLabel)\""
     }
 }
 

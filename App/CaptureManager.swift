@@ -1,6 +1,7 @@
 import Combine
 import CoreMedia
 import Foundation
+import UIKit
 
 #if canImport(ScreenCaptureKit)
 import ScreenCaptureKit
@@ -73,11 +74,19 @@ final class CaptureManager: NSObject, ObservableObject {
         // fix7 orientation diagnostics
         var orientationRawValue: Int = -1
         var orientationLabel: String = "unknown"
+        var orientationSource: String = "none"
+        var gravityX: Double = 0
+        var gravityY: Double = 0
+        var contentRectLabel: String = "—"
     }
 
     @Published private(set) var state: State = .idle
     @Published private(set) var stats = Stats()
     @Published var preset: QualityPreset = .balanced
+    /// fix8 manual orientation escape hatch (Auto/Portrait/Landscape).
+    @Published var orientationOverride: StreamPipeline.OrientationOverride = .auto {
+        didSet { pipeline.setOrientationOverride(orientationOverride) }
+    }
 
     let streamServer = StreamServer()
     let castManager = CastManager()
@@ -86,6 +95,9 @@ final class CaptureManager: NSObject, ObservableObject {
     /// suspend the app on the Home Screen despite the declared
     /// `audio` background mode, freezing the stream.
     let keepAlive = BackgroundKeepAlive()
+    /// fix8: CoreMotion gravity + UIDevice orientation signals
+    /// (videoOrientation attachment is absent on iOS 27.2.1).
+    let orientationTracker = OrientationTracker()
     /// Lock-protected last SCStream error, readable from the HTTP
     /// server queue for /status.
     let diagnostics = StreamDiagnostics()
@@ -120,6 +132,7 @@ final class CaptureManager: NSObject, ObservableObject {
         // HTTP server pulls playlist/segments from the muxer. Set once;
         // providers are called on the server's network queue and the
         // muxer is internally locked.
+        pipeline.orientationTracker = orientationTracker
         let muxer = pipeline.muxer
         streamServer.playlistProvider = { muxer.playlist() }
         streamServer.segmentProvider = { muxer.segment(sequence: $0) }
@@ -157,6 +170,7 @@ final class CaptureManager: NSObject, ObservableObject {
         // session during picker/SCK setup is a suspect in the v0.2.2
         // foreground regression.
         pipeline.start(preset: preset)
+        orientationTracker.start()
         streamServer.start()
         presentPicker()
     }
@@ -177,6 +191,7 @@ final class CaptureManager: NSObject, ObservableObject {
                 try? await streamToStop.stopCapture()
             }
             pipeline.stop()
+            orientationTracker.stop()
             streamServer.stop()
             castManager.stopPlayback()
             keepAlive.stop()
@@ -185,6 +200,7 @@ final class CaptureManager: NSObject, ObservableObject {
         }
         #else
         pipeline.stop()
+        orientationTracker.stop()
         streamServer.stop()
         castManager.stopPlayback()
         keepAlive.stop()
@@ -205,6 +221,7 @@ final class CaptureManager: NSObject, ObservableObject {
         guard #available(iOS 27, *) else {
             state = .failed("ScreenCaptureKit requires iOS 27.")
             pipeline.stop()
+            orientationTracker.stop()
             streamServer.stop()
             keepAlive.stop()
             return
@@ -213,6 +230,7 @@ final class CaptureManager: NSObject, ObservableObject {
         guard picker.isAvailable else {
             state = .failed("Screen capture is not available on this device.")
             pipeline.stop()
+            orientationTracker.stop()
             streamServer.stop()
             keepAlive.stop()
             return
@@ -256,7 +274,7 @@ final class CaptureManager: NSObject, ObservableObject {
 
         let handler = SampleHandler(counter: counter)
         let pipeline = self.pipeline
-        handler.onVideoSample = { pipeline.handleVideo($0, orientationRawValue: $1) }
+        handler.onVideoSample = { pipeline.handleVideo($0, frameInfo: $1) }
         handler.onAudioSample = { pipeline.handleAudio($0) }
         handler.onStreamStopped = { [weak self] error in
             Task { @MainActor in
@@ -279,6 +297,7 @@ final class CaptureManager: NSObject, ObservableObject {
         } catch {
             state = .failed("Could not attach stream outputs: \(error.localizedDescription)")
             pipeline.stop()
+            orientationTracker.stop()
             streamServer.stop()
             keepAlive.stop()
             return
@@ -310,6 +329,7 @@ final class CaptureManager: NSObject, ObservableObject {
                 state = .failed("Capture failed to start: \(error.localizedDescription)")
                 stopStatsTimer()
                 pipeline.stop()
+                orientationTracker.stop()
                 streamServer.stop()
                 keepAlive.stop()
             }
@@ -391,6 +411,10 @@ final class CaptureManager: NSObject, ObservableObject {
         stats.lastEncodeError = pipelineStats.lastEncodeError
         stats.orientationRawValue = pipelineStats.orientationRawValue
         stats.orientationLabel = pipelineStats.orientationLabel
+        stats.orientationSource = pipelineStats.orientationSource
+        stats.gravityX = pipelineStats.gravityX
+        stats.gravityY = pipelineStats.gravityY
+        stats.contentRectLabel = pipelineStats.contentRectLabel
         stats.castLoadCount = castManager.loadCount
         stats.lastCastError = castManager.lastLoadError
         diagnostics.recordCast(loadCount: castManager.loadCount,
@@ -447,6 +471,7 @@ extension CaptureManager: SCContentSharingPickerObserver {
             if state == .presentingPicker {
                 state = .idle
                 pipeline.stop()
+                orientationTracker.stop()
                 streamServer.stop()
                 keepAlive.stop()
             }
@@ -457,6 +482,7 @@ extension CaptureManager: SCContentSharingPickerObserver {
         Task { @MainActor in
             state = .failed("Picker failed to start: \(error.localizedDescription)")
             pipeline.stop()
+            orientationTracker.stop()
             streamServer.stop()
             keepAlive.stop()
         }
@@ -591,9 +617,9 @@ final class StreamDiagnostics {
 final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
     private let counter: SampleCounter
 
-    /// Called on the video sample queue for each screen frame, with
-    /// the SCStreamFrameInfo.videoOrientation raw value (-1 absent).
-    var onVideoSample: ((CMSampleBuffer, Int) -> Void)?
+    /// Called on the video sample queue for each screen frame,
+    /// with extracted frame-info attachments (fix8).
+    var onVideoSample: ((CMSampleBuffer, StreamPipeline.FrameInfo) -> Void)?
     /// Called on the audio sample queue for each app-audio buffer.
     var onAudioSample: ((CMSampleBuffer) -> Void)?
     /// Called when SCStream stops on its own (error, user stop via
@@ -618,7 +644,7 @@ final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
                 height = CVPixelBufferGetHeight(pixelBuffer)
             }
             counter.recordVideo(width: width, height: height)
-            onVideoSample?(sampleBuffer, Self.orientationRawValue(from: sampleBuffer))
+            onVideoSample?(sampleBuffer, Self.frameInfo(from: sampleBuffer))
         case .audio:
             counter.recordAudio()
             onAudioSample?(sampleBuffer)
@@ -629,19 +655,44 @@ final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// fix7: read the videoOrientation frame-info attachment (new in
-    /// iOS 27). Value type is undocumented; handle NSNumber/Int/
-    /// String defensively. -1 when the attachment is absent.
-    private static func orientationRawValue(from sampleBuffer: CMSampleBuffer) -> Int {
+    /// fix7/fix8: extract frame-info attachments defensively.
+    /// videoOrientation proved absent on iOS 27.2.1 full-display
+    /// capture (raw -1 sideways); contentRect/screenRect aspect is
+    /// the fallback attachment signal, dimensions surfaced in
+    /// stats either way.
+    private static func frameInfo(from sampleBuffer: CMSampleBuffer)
+        -> StreamPipeline.FrameInfo {
+        var info = StreamPipeline.FrameInfo()
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
                 sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let value = attachments.first?[.videoOrientation] else {
-            return -1
+              let first = attachments.first else {
+            return info
         }
-        if let number = value as? NSNumber { return number.intValue }
-        if let int = value as? Int { return int }
-        if let string = value as? String, let int = Int(string) { return int }
-        return -1
+        if let value = first[.videoOrientation] {
+            if let number = value as? NSNumber {
+                info.orientationRawValue = number.intValue
+            } else if let int = value as? Int {
+                info.orientationRawValue = int
+            } else if let string = value as? String, let int = Int(string) {
+                info.orientationRawValue = int
+            }
+        }
+        if let rect = rectValue(first[.contentRect]) {
+            info.contentRectWidth = Double(rect.width)
+            info.contentRectHeight = Double(rect.height)
+        }
+        if let rect = rectValue(first[.screenRect]) {
+            info.screenRectWidth = Double(rect.width)
+            info.screenRectHeight = Double(rect.height)
+        }
+        return info
+    }
+
+    private static func rectValue(_ value: Any?) -> CGRect? {
+        guard let value else { return nil }
+        if let rect = value as? CGRect { return rect }
+        if let nsValue = value as? NSValue { return nsValue.cgRectValue }
+        return nil
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {

@@ -15,6 +15,7 @@ struct ContentView: View {
                     header
                     statusCard
                     presetPicker
+                    orientationPicker
                     controls
                     streamInfo
                     footnote
@@ -69,6 +70,7 @@ struct ContentView: View {
             statRow("Frame rate", String(format: "%.1f fps", capture.stats.framesPerSecond))
             statRow("Frame size", frameSizeText)
             statRow("Orientation", orientationText)
+            statRow("Content rect", capture.stats.contentRectLabel)
             statRow("Audio buffers", "\(capture.stats.audioBuffers)")
             statRow("Mic buffers", "\(capture.stats.microphoneBuffers)")
             statRow("Encoded video", "\(capture.stats.encodedVideoFrames) frames")
@@ -134,7 +136,25 @@ struct ContentView: View {
     }
 
     private var orientationText: String {
-        "\(capture.stats.orientationLabel) · raw \(capture.stats.orientationRawValue)"
+        let g = String(format: "g(%.2f, %.2f)",
+                       capture.stats.gravityX, capture.stats.gravityY)
+        return "\(capture.stats.orientationLabel) · \(capture.stats.orientationSource) · \(g)"
+    }
+
+    private var orientationPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Orientation")
+                .font(.headline)
+            Picker("Orientation", selection: $capture.orientationOverride) {
+                ForEach(StreamPipeline.OrientationOverride.allCases) { override in
+                    Text(override.displayName).tag(override)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text("Auto detects rotation. Force Landscape if detection fails.")
+                .font(.caption)
+                .foregroundColor(.gray)
+        }
     }
 
     private var keepAliveText: String {
