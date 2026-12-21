@@ -27,7 +27,7 @@ final class StreamPipeline {
 
     let videoEncoder = VideoEncoder()
     let audioEncoder = AudioEncoder()
-    let muxer = TSMuxer(segmentDuration: 1.0)
+    let muxer = TSMuxer(segmentDuration: 0.5)  // fix11 latency
 
     private let lock = NSLock()
     private var running = false
@@ -449,7 +449,8 @@ final class StreamPipeline {
         // Monotonic + cadence guard. fix10: ~5 fps repeats instead
         // of ~10 — the screen is static by definition here, and
         // each repeat is a full software encode of a canvas frame.
-        // 5 fps still cuts 1 s segments on forced keyframes.
+        // 5 fps still cuts ~0.6 s segments on forced keyframes
+        // (fix11 0.5 s target; repeat cadence quantizes it).
         guard ptsSeconds > lastRepeatPTSSeconds + 0.18,
               let latest = latestVideoPTSSeconds, ptsSeconds > latest else {
             lock.unlock()
@@ -508,6 +509,8 @@ final class StreamPipeline {
         var contentRectLabel = "—"
         // fix9: rotation actually applied to frames
         var appliedRotation = "none"
+        // fix11: segment publish lag; -1 if none yet
+        var segmentPublishLagSeconds: Double = -1
     }
 
     var stats: Stats {
@@ -543,7 +546,8 @@ final class StreamPipeline {
                      gravityX: gravityX,
                      gravityY: gravityY,
                      contentRectLabel: contentRectLabel,
-                     appliedRotation: appliedRotation)
+                     appliedRotation: appliedRotation,
+                     segmentPublishLagSeconds: muxer.publishLagSeconds)
     }
 
     /// JSON fragment (no braces) for StreamServer's /status.
@@ -568,7 +572,8 @@ final class StreamPipeline {
             + "\"gravityX\":\((s.gravityX * 100).rounded() / 100),"
             + "\"gravityY\":\((s.gravityY * 100).rounded() / 100),"
             + "\"contentRect\":\"\(s.contentRectLabel)\","
-            + "\"appliedRotation\":\"\(s.appliedRotation)\""
+            + "\"appliedRotation\":\"\(s.appliedRotation)\","
+            + "\"segmentPublishLagSeconds\":\((s.segmentPublishLagSeconds * 100).rounded() / 100)"
     }
 }
 

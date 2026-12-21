@@ -82,6 +82,7 @@ struct ContentView: View {
             statRow("Segment rate", String(format: "%.2f /s", capture.stats.segmentRatePerSecond))
             statRow("Last segment", lastSegmentText)
             statRow("Last EXTINF", String(format: "%.2f s", capture.stats.lastSegmentDuration))
+            statRow("Publish lag", publishLagText)
             statRow("Discontinuities", "\(capture.stats.discontinuityCount)")
             statRow("Playlist seq", "\(capture.stats.mediaSequence)")
             statRow("Repeat frames", "\(capture.stats.repeatFrames)")
@@ -89,6 +90,7 @@ struct ContentView: View {
             statRow("Stream server", capture.streamServer.isRunning ? "Running" : "Stopped")
             statRow("Cast", capture.castManager.state.label)
             statRow("Cast loads", "\(capture.stats.castLoadCount)")
+            statRow("Receiver lag", receiverLagText)
             if let castError = capture.stats.lastCastError {
                 HStack(alignment: .top) {
                     Text("Cast load error").foregroundColor(.gray)
@@ -163,6 +165,18 @@ struct ContentView: View {
         return capture.stats.keepAlivePlaying
             ? "Active · playing"
             : "Active · NOT playing"
+    }
+
+    private var publishLagText: String {
+        let lag = capture.stats.segmentPublishLagSeconds
+        return lag < 0 ? "—" : String(format: "%.2f s", lag)
+    }
+
+    private var receiverLagText: String {
+        let lag = capture.stats.receiverLagSeconds
+        let seeks = capture.stats.castDriftSeekCount
+        return lag < 0 ? "— · seeks \(seeks)"
+                       : String(format: "%.1f s · seeks %d", lag, seeks)
     }
 
     private var lastSegmentText: String {

@@ -49,6 +49,13 @@ final class CastManager: NSObject, ObservableObject {
     /// (each reload restarts receiver playback = picture jumps).
     @Published private(set) var loadCount = 0
     @Published private(set) var lastLoadError: String?
+    /// fix11 drift diagnostics: receiver seconds behind live edge
+    /// (liveSeekableRange end - stream position); -1 = unknown.
+    @Published private(set) var receiverLagSeconds: Double = -1
+    @Published private(set) var driftSeekCount = 0
+    private var lastDriftSeekAt = Date.distantPast
+    private var lastLoadAt = Date.distantPast
+    private var consecutiveDeepLagTicks = 0
 
     /// Fired when a media load request fails, so CaptureManager can
     /// retry on its next timer tick instead of assuming success.
@@ -114,18 +121,86 @@ final class CastManager: NSObject, ObservableObject {
 
         let loadOptions = GCKMediaLoadOptions()
         loadOptions.autoplay = true
-        loadOptions.playPosition = 0
+        // fix11: do NOT set playPosition. Its default is
+        // kGCKInvalidTimeInterval = "default playback position"
+        // (live edge area for live streams). We previously set 0,
+        // i.e. start of stream/window — a prime suspect for the
+        // receiver parking 6-7 s behind and staying there.
         let request = remoteMediaClient.loadMedia(mediaInfo, with: loadOptions)
         request.delegate = self
         loadRequest = request
         loadCount += 1
+        lastLoadAt = Date()
+        consecutiveDeepLagTicks = 0
+        receiverLagSeconds = -1
         NSLog("ShadowCast: Cast load requested: %@", streamURL.absoluteString)
         return true
+    }
+
+    /// fix11 receiver drift correction, called ~2x/s from
+    /// CaptureManager's stats tick while capturing + loaded.
+    ///
+    /// The Default Media Receiver tends to sit deep behind the
+    /// live edge (6-7 s observed smooth on fix10 even on Low, so
+    /// it's receiver buffering, not encode). If lag stays >5 s
+    /// for ~2 s of ticks, seek to ~3 s behind the edge — shallow
+    /// enough to matter, deep enough to avoid the skip-buffering
+    /// seen at ~3 s total delay. Max once per 20 s; only while
+    /// playing a live stream with a sane seekable range.
+    ///
+    /// API verified against Google Cast iOS SDK docs 2026-12-21:
+    /// GCKRemoteMediaClient.approximateStreamPosition() /
+    /// approximateLiveSeekableRangeEnd() / mediaStatus /
+    /// playingLiveStream; GCKMediaStatus.liveSeekableRange
+    /// (startTime/endTime); GCKMediaSeekOptions interval/relative/
+    /// resumeState; seek(with:).
+    func tickDriftCorrection() {
+        guard case .playing = state,
+              let session = GCKCastContext.sharedInstance().sessionManager.currentCastSession,
+              let client = session.remoteMediaClient,
+              client.playingLiveStream,
+              let range = client.mediaStatus?.liveSeekableRange else {
+            receiverLagSeconds = -1
+            consecutiveDeepLagTicks = 0
+            return
+        }
+        let position = client.approximateStreamPosition()
+        let edge = client.approximateLiveSeekableRangeEnd()
+        let lag = edge - position
+        guard position.isFinite, edge.isFinite, lag.isFinite,
+              lag > -1, lag < 120, range.endTime > range.startTime else {
+            receiverLagSeconds = -1
+            consecutiveDeepLagTicks = 0
+            return
+        }
+        receiverLagSeconds = max(0, lag)
+        // Let initial buffering settle after load.
+        guard Date().timeIntervalSince(lastLoadAt) > 10 else { return }
+        if lag > 5.0 {
+            consecutiveDeepLagTicks += 1
+        } else {
+            consecutiveDeepLagTicks = 0
+        }
+        guard consecutiveDeepLagTicks >= 4,
+              Date().timeIntervalSince(lastDriftSeekAt) > 20 else { return }
+        let target = edge - 3.0
+        guard target > range.startTime + 0.5, target > position + 1.0 else { return }
+        let options = GCKMediaSeekOptions()
+        options.interval = target
+        options.relative = false
+        options.resumeState = .play
+        _ = client.seek(with: options)
+        driftSeekCount += 1
+        lastDriftSeekAt = Date()
+        consecutiveDeepLagTicks = 0
+        NSLog("ShadowCast: drift seek lag %.1fs -> target %.1f (edge %.1f)", lag, target, edge)
     }
 
     /// Stop playback on the TV but keep the session connected, so
     /// restarting mirroring can reload without re-picking the device.
     func stopPlayback() {
+        receiverLagSeconds = -1
+        consecutiveDeepLagTicks = 0
         if let session = GCKCastContext.sharedInstance().sessionManager.currentCastSession {
             _ = session.remoteMediaClient?.stop()
         }

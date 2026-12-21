@@ -66,7 +66,7 @@ final class CaptureManager: NSObject, ObservableObject {
         var lastSegmentDuration: Double = 0
         var castLoadCount: Int = 0
         // fix10: encoded fps; <30 while screen moves = encoder
-        // below realtime (latency grows). Compare Segment rate ~1.
+        // below realtime (latency grows). Compare Segment rate ~2.
         var encodedFramesPerSecond: Double = 0
         var lastCastError: String?
         var keepAlivePlaying: Bool = false
@@ -82,6 +82,10 @@ final class CaptureManager: NSObject, ObservableObject {
         var gravityY: Double = 0
         var contentRectLabel: String = "—"
         var appliedRotation: String = "none"
+        // fix11 latency diagnostics
+        var segmentPublishLagSeconds: Double = -1
+        var receiverLagSeconds: Double = -1
+        var castDriftSeekCount: Int = 0
     }
 
     @Published private(set) var state: State = .idle
@@ -402,7 +406,7 @@ final class CaptureManager: NSObject, ObservableObject {
         if elapsed >= 0.9 {
             stats.framesPerSecond = Double(snap.videoFrames - lastFPSCount) / elapsed
             lastFPSCount = snap.videoFrames
-            // fix5 rates: healthy segment rate ~1.0/s; audio buffers
+            // fix5/fix11 rates: healthy segment rate ~2.0/s (0.5 s segments); audio buffers
             // steady (SCK cadence) rather than bursty/zero.
             let produced = pipeline.stats.segmentsProduced
             stats.segmentRatePerSecond = Double(produced - lastRateSegments) / elapsed
@@ -446,6 +450,9 @@ final class CaptureManager: NSObject, ObservableObject {
         stats.gravityY = pipelineStats.gravityY
         stats.contentRectLabel = pipelineStats.contentRectLabel
         stats.appliedRotation = pipelineStats.appliedRotation
+        stats.segmentPublishLagSeconds = pipelineStats.segmentPublishLagSeconds
+        stats.receiverLagSeconds = castManager.receiverLagSeconds
+        stats.castDriftSeekCount = castManager.driftSeekCount
         stats.castLoadCount = castManager.loadCount
         stats.lastCastError = castManager.lastLoadError
         diagnostics.recordCast(loadCount: castManager.loadCount,
@@ -458,6 +465,9 @@ final class CaptureManager: NSObject, ObservableObject {
         }
         pipeline.tickSilenceFill()
         maybeLoadCast()
+        if state == .capturing, castLoadSent {
+            castManager.tickDriftCorrection()
+        }
     }
 
     /// Forgiving Cast flow, checked ~2x/second while capturing: once a
@@ -473,10 +483,10 @@ final class CaptureManager: NSObject, ObservableObject {
         }
         guard !castLoadSent,
               Date() >= castRetryAfter,
-              // fix10 latency: cushion 3 (was 5). EXT-X-START -2
-              // needs 2 segments behind the live edge; 3 leaves one
-              // spare without letting the receiver sit 5+ s deep.
-              pipeline.muxer.segmentCount >= 3,
+              // fix11 latency: cushion 4 x 0.5 s = 2 s. EXT-X-START
+              // -1.5 needs 3 segments behind the live edge; 4 leaves
+              // one spare without letting the receiver sit deep.
+              pipeline.muxer.segmentCount >= 4,
               let url = streamServer.streamURL else { return }
         if castManager.load(streamURL: url) {
             castLoadSent = true

@@ -195,14 +195,28 @@ let extra = statusProvider?() ?? ""
         headers += "Access-Control-Allow-Origin: *\r\n"
         headers += "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
         headers += "Access-Control-Allow-Headers: *\r\n"
+        // fix11: Date header helps the receiver/Shaka align its
+        // wall clock with our PROGRAM-DATE-TIME live edge.
+        headers += "Date: \(Self.httpDateFormatter.string(from: Date()))\r\n"
         if noCache {
             headers += "Cache-Control: no-store, no-cache, must-revalidate\r\n"
+            headers += "Pragma: no-cache\r\n"
+            headers += "Expires: 0\r\n"
         }
         headers += "Connection: close\r\n\r\n"
         var data = Data(headers.utf8)
         data.append(body)
         return data
     }
+
+    /// RFC 1123 GMT date for the HTTP Date header.
+    private nonisolated static let httpDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return formatter
+    }()
 
     /// Fallback if no provider is wired: a valid live playlist with
     /// nothing to play yet.

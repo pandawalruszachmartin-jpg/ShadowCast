@@ -15,10 +15,10 @@ import Foundation
 ///     90 kHz TS time with a 1.4 s start offset (like ffmpeg) so nothing
 ///     is ever negative and the receiver has decoder headroom.
 ///   - Frames collect into the current segment; a keyframe at/after
-///     segmentStart + ~1 s closes the segment and opens the next.
+///     segmentStart + ~0.5 s closes the segment and opens the next (fix11).
 ///     At close, frames are sorted by PTS and packetized (PAT, PMT, then
 ///     PES packets), so small audio/video arrival skew doesn't matter.
-///   - Last ~10 segments live in a ring buffer; playlist() renders the
+///   - Last ~12 segments live in a ring buffer; playlist() renders the
 ///     live HLS playlist. Rotation/format changes close the segment and
 ///     flag the next one with EXT-X-DISCONTINUITY.
 ///
@@ -33,11 +33,17 @@ final class TSMuxer {
         let data: Data
         let duration: Double
         let discontinuity: Bool
+        /// fix11: wall-clock time of this segment's first frame, for
+        /// EXT-X-PROGRAM-DATE-TIME. Lets the receiver (Shaka in the
+        /// Default Media Receiver) compute the live edge from wall
+        /// time instead of guessing from segment counts.
+        let startDate: Date?
     }
 
-    /// Segment length target. 1 s for the MVP; 0.5 s is a latency
-    /// experiment once we know how the receiver's buffer behaves
-    /// (M0 measured ~6 s end-to-end with 1 s segments).
+    /// Segment length target. fix11: 0.5 s (was 1 s). The receiver
+    /// parks a roughly fixed number of segments behind the live
+    /// edge, so halving segment length roughly halves that depth;
+    /// keyframes are forced every 0.5 s to match (VideoEncoder).
     let segmentDuration: Double
 
     // TS PIDs. PCR rides on the video PID.
@@ -61,16 +67,25 @@ final class TSMuxer {
     private var segments: [Segment] = []
     private var nextSequence = 0
     private var totalProduced = 0
-    /// fix10 latency: 10 s window (was 20). Receiver should sit
-    /// ~2-3 s behind live edge (EXT-X-START -2, cushion 3); 10
-    /// leaves ~7 s stall margin before eviction, while a 20 s
-    /// window let a lagging receiver drift far behind and stay
-    /// there (9 s delay observed on Balanced).
-    private let maxSegments = 10
+    /// fix11 latency: 12 segments x 0.5 s = 6 s window. Receiver
+    /// should sit ~2-3 s behind live edge (EXT-X-START -1.5,
+    /// cushion 4); 6 s leaves ~3 s stall margin before eviction
+    /// without letting a lagging receiver park 6-7 s deep (the
+    /// fix10 smooth-but-delayed behavior).
+    private let maxSegments = 12
     private var lastSegmentClosedAt: Date?
 
     /// Host-clock seconds of the first video frame; nil until streaming.
     private var originSeconds: Double?
+    /// fix11: wall-clock date when the origin frame reached the
+    /// muxer. Anchors PTS -> wall time for PROGRAM-DATE-TIME and
+    /// publish-lag. Includes first-frame encode delay (~0.1 s),
+    /// close enough for live-edge purposes.
+    private var originWallDate: Date?
+    /// fix11: seconds between a segment's PTS end (wall-mapped)
+    /// and when it actually closed/published. ~0 = production is
+    /// realtime; growing = encoder/muxer below realtime.
+    private var lastPublishLagSeconds: Double = -1
     private var currentFrames: [Frame] = []
     private var currentSegmentStart90: Int64?
     private var currentSegmentDiscontinuity = false
@@ -100,6 +115,7 @@ final class TSMuxer {
 
         if originSeconds == nil {
             originSeconds = ptsSeconds
+            originWallDate = Date()
             // Convert any audio that beat the first video frame.
             for raw in pendingAudioRaw {
                 if let pts90 = convert(raw.ptsSeconds), pts90 >= 0 {
@@ -196,6 +212,8 @@ final class TSMuxer {
         nextSequence = 0
         totalProduced = 0
         originSeconds = nil
+        originWallDate = nil
+        lastPublishLagSeconds = -1
         currentFrames.removeAll()
         currentSegmentStart90 = nil
         currentSegmentDiscontinuity = false
@@ -280,9 +298,22 @@ final class TSMuxer {
                 data.append(packets)
             }
         }
+        // fix11: wall-clock mapping. Segment start PTS90 -> seconds
+        // from origin (undo the 1.4 s start offset) -> + origin wall.
+        var segmentStartDate: Date?
+        if let originWallDate, let start90 = currentSegmentStart90 {
+            let startOffset = Double(start90) / 90_000.0 - Self.startOffsetSeconds
+            segmentStartDate = originWallDate.addingTimeInterval(startOffset)
+            // Publish lag: this segment's content ends at
+            // start+duration; if that wall time is well in the past,
+            // production is behind realtime.
+            let endWall = segmentStartDate!.addingTimeInterval(max(0.1, duration))
+            lastPublishLagSeconds = Date().timeIntervalSince(endWall)
+        }
         segments.append(Segment(sequence: nextSequence, data: data,
                                 duration: max(0.1, duration),
-                                discontinuity: currentSegmentDiscontinuity))
+                                discontinuity: currentSegmentDiscontinuity,
+                                startDate: segmentStartDate))
         if currentSegmentDiscontinuity {
             discontinuitySegmentCount += 1
         }
@@ -321,15 +352,20 @@ final class TSMuxer {
             "#EXT-X-TARGETDURATION:\(max(1, Int(ceil(maxDuration))))",
             "#EXT-X-MEDIA-SEQUENCE:\(segments.first?.sequence ?? nextSequence)",
             "#EXT-X-INDEPENDENT-SEGMENTS",
-            // fix10 latency: start ~2 s behind live edge (was 3).
-            // 1 s segments + 3-segment load cushion: -2 keeps one
-            // full segment of jitter margin ahead of the playhead
-            // without parking the receiver deeper than needed.
-            "#EXT-X-START:TIME-OFFSET=-2.0,PRECISE=NO",
+            // fix11 latency: start ~1.5 s behind live edge.
+            // 0.5 s segments + 4-segment (2 s) load cushion: -1.5
+            // keeps ~3 segments of jitter margin ahead of the
+            // playhead. Shallower (-1) risks the skip-buffering
+            // Zach saw when starts landed ~3 s total; deeper is
+            // the 6-7 s smooth delay we're fixing.
+            "#EXT-X-START:TIME-OFFSET=-1.5,PRECISE=NO",
         ]
         for segment in segments {
             if segment.discontinuity {
                 lines.append("#EXT-X-DISCONTINUITY")
+            }
+            if let startDate = segment.startDate {
+                lines.append("#EXT-X-PROGRAM-DATE-TIME:\(Self.pdtFormatter.string(from: startDate))")
             }
             lines.append(String(format: "#EXTINF:%.3f,", segment.duration))
             lines.append(String(format: "seg_%05d.ts", segment.sequence))
@@ -385,6 +421,23 @@ final class TSMuxer {
         defer { lock.unlock() }
         return lastSegmentDuration
     }
+
+    /// fix11: segment publish lag in seconds; -1 if none yet.
+    /// Healthy ~0-0.3. >1 = production behind realtime.
+    var publishLagSeconds: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastPublishLagSeconds
+    }
+
+    /// ISO-8601 UTC with milliseconds, as HLS PDT requires.
+    private static let pdtFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"
+        return formatter
+    }()
 
     // MARK: - Pure TS packet builders (mirrored by off-device tests)
 
