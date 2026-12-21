@@ -142,10 +142,12 @@ final class CastManager: NSObject, ObservableObject {
     ///
     /// The Default Media Receiver tends to sit deep behind the
     /// live edge (6-7 s observed smooth on fix10 even on Low, so
-    /// it's receiver buffering, not encode). If lag stays >5 s
-    /// for ~2 s of ticks, seek to ~3 s behind the edge — shallow
-    /// enough to matter, deep enough to avoid the skip-buffering
-    /// seen at ~3 s total delay. Max once per 20 s; only while
+    /// it's receiver buffering, not encode). If lag stays >5.5 s
+    /// for ~3 s of ticks, seek to ~4 s behind the edge — inside
+    /// the smooth 3-4 s target, not the shallow zone that made
+    /// fix11 cycle buffer-play-buffer. Max once per 30 s (fix12;
+    /// audit showed the 20 s cap already ruled it out as the
+    /// ~3 s burst cadence); only while
     /// playing a live stream with a sane seekable range.
     ///
     /// API verified against Google Cast iOS SDK docs 2026-12-21:
@@ -176,14 +178,14 @@ final class CastManager: NSObject, ObservableObject {
         receiverLagSeconds = max(0, lag)
         // Let initial buffering settle after load.
         guard Date().timeIntervalSince(lastLoadAt) > 10 else { return }
-        if lag > 5.0 {
+        if lag > 5.5 {
             consecutiveDeepLagTicks += 1
         } else {
             consecutiveDeepLagTicks = 0
         }
-        guard consecutiveDeepLagTicks >= 4,
-              Date().timeIntervalSince(lastDriftSeekAt) > 20 else { return }
-        let target = edge - 3.0
+        guard consecutiveDeepLagTicks >= 6,
+              Date().timeIntervalSince(lastDriftSeekAt) > 30 else { return }
+        let target = edge - 4.0
         guard target > range.startTime + 0.5, target > position + 1.0 else { return }
         let options = GCKMediaSeekOptions()
         options.interval = target

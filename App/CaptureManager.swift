@@ -483,10 +483,12 @@ final class CaptureManager: NSObject, ObservableObject {
         }
         guard !castLoadSent,
               Date() >= castRetryAfter,
-              // fix11 latency: cushion 4 x 0.5 s = 2 s. EXT-X-START
-              // -1.5 needs 3 segments behind the live edge; 4 leaves
-              // one spare without letting the receiver sit deep.
-              pipeline.muxer.segmentCount >= 4,
+              // fix12: cushion 5 x 1 s = 5 s at load. EXT-X-START
+              // -3 starts the playhead 3 s behind live with ~2 s
+              // of already-published segments ahead of it, so the
+              // receiver's buffer goal is met immediately instead
+              // of buffer-play-buffer cycling (fix11 burstiness).
+              pipeline.muxer.segmentCount >= 5,
               let url = streamServer.streamURL else { return }
         if castManager.load(streamURL: url) {
             castLoadSent = true

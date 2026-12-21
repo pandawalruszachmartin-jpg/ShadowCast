@@ -27,7 +27,7 @@ final class StreamPipeline {
 
     let videoEncoder = VideoEncoder()
     let audioEncoder = AudioEncoder()
-    let muxer = TSMuxer(segmentDuration: 0.5)  // fix11 latency
+    let muxer = TSMuxer(segmentDuration: 1.0)  // fix12: back to 1 s (see TSMuxer)
 
     private let lock = NSLock()
     private var running = false

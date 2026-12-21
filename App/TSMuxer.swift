@@ -15,10 +15,10 @@ import Foundation
 ///     90 kHz TS time with a 1.4 s start offset (like ffmpeg) so nothing
 ///     is ever negative and the receiver has decoder headroom.
 ///   - Frames collect into the current segment; a keyframe at/after
-///     segmentStart + ~0.5 s closes the segment and opens the next (fix11).
+///     segmentStart + ~1 s closes the segment and opens the next.
 ///     At close, frames are sorted by PTS and packetized (PAT, PMT, then
 ///     PES packets), so small audio/video arrival skew doesn't matter.
-///   - Last ~12 segments live in a ring buffer; playlist() renders the
+///   - Last ~10 segments live in a ring buffer; playlist() renders the
 ///     live HLS playlist. Rotation/format changes close the segment and
 ///     flag the next one with EXT-X-DISCONTINUITY.
 ///
@@ -40,10 +40,21 @@ final class TSMuxer {
         let startDate: Date?
     }
 
-    /// Segment length target. fix11: 0.5 s (was 1 s). The receiver
-    /// parks a roughly fixed number of segments behind the live
-    /// edge, so halving segment length roughly halves that depth;
-    /// keyframes are forced every 0.5 s to match (VideoEncoder).
+    /// Segment length target: 1 s. fix11 tried 0.5 s segments +
+    /// 2 s cushion + EXT-X-START -1.5: delay dropped to a clean
+    /// 3 s (playPosition removal worked) but playback went bursty
+    /// — picture updating every ~3 s with the red buffer bar.
+    /// Audit (fix12): PDT math verified correct (sign, UTC format,
+    /// increments = EXTINF; if anything PDT is ~0.1 s late, the
+    /// safe direction) and drift seek cannot fire oftener than
+    /// its cap, so neither explains a 3 s cadence. The shallow
+    /// buffer does: playhead 1.5 s behind live with segments
+    /// publishing in realtime leaves the Default receiver below
+    /// its rebuffering goal, so it buffer-play-buffer cycles;
+    /// TARGETDURATION=1 with 0.5 s EXTINF also quantizes its
+    /// playlist polling, compounding the drain. fix12 keeps the
+    /// live-edge start but restores 1 s segments with a deeper
+    /// cushion/START (smooth 3-4 s target).
     let segmentDuration: Double
 
     // TS PIDs. PCR rides on the video PID.
@@ -67,12 +78,12 @@ final class TSMuxer {
     private var segments: [Segment] = []
     private var nextSequence = 0
     private var totalProduced = 0
-    /// fix11 latency: 12 segments x 0.5 s = 6 s window. Receiver
-    /// should sit ~2-3 s behind live edge (EXT-X-START -1.5,
-    /// cushion 4); 6 s leaves ~3 s stall margin before eviction
-    /// without letting a lagging receiver park 6-7 s deep (the
-    /// fix10 smooth-but-delayed behavior).
-    private let maxSegments = 12
+    /// fix12: 10 segments x 1 s = 10 s window. Playhead sits
+    /// ~3 s behind live (EXT-X-START -3); window leaves ~7 s
+    /// stall margin before eviction without inviting the
+    /// receiver to park at the window start (playPosition is no
+    /// longer set, so it shouldn't).
+    private let maxSegments = 10
     private var lastSegmentClosedAt: Date?
 
     /// Host-clock seconds of the first video frame; nil until streaming.
@@ -349,16 +360,20 @@ final class TSMuxer {
         var lines = [
             "#EXTM3U",
             "#EXT-X-VERSION:6",
-            "#EXT-X-TARGETDURATION:\(max(1, Int(ceil(maxDuration))))",
+            // RFC 8216: EXTINF rounded to nearest int must be
+            // <= TARGETDURATION. ceil() let one 1.03 s segment
+            // poison this to 2 and slow receiver playlist polling.
+            "#EXT-X-TARGETDURATION:\(max(1, Int(maxDuration.rounded())))",
             "#EXT-X-MEDIA-SEQUENCE:\(segments.first?.sequence ?? nextSequence)",
             "#EXT-X-INDEPENDENT-SEGMENTS",
-            // fix11 latency: start ~1.5 s behind live edge.
-            // 0.5 s segments + 4-segment (2 s) load cushion: -1.5
-            // keeps ~3 segments of jitter margin ahead of the
-            // playhead. Shallower (-1) risks the skip-buffering
-            // Zach saw when starts landed ~3 s total; deeper is
-            // the 6-7 s smooth delay we're fixing.
-            "#EXT-X-START:TIME-OFFSET=-1.5,PRECISE=NO",
+            // fix12: start ~3 s behind live edge. 1 s segments +
+            // 5-segment (5 s) load cushion: playhead begins with
+            // ~2 s of published segments ahead of it and 3 s of
+            // buffer depth, meeting the receiver's rebuffering
+            // goal so playback is smooth at ~3-4 s total delay.
+            // fix11's -1.5/2 s cushion was below that goal and
+            // cycled buffer-play-buffer every ~3 s.
+            "#EXT-X-START:TIME-OFFSET=-3.0,PRECISE=NO",
         ]
         for segment in segments {
             if segment.discontinuity {

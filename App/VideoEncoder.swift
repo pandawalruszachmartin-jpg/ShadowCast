@@ -27,11 +27,10 @@ import VideoToolbox
 ///   pillarboxed, landscape letterboxed). Stream resolution never
 ///   changes on rotation, so the Cast receiver's load-time aspect
 ///   lock (which fix9's reload could not break) is a non-issue.
-/// - Keyframe forced at least every 0.5 s (by PTS, fix11) so the TS
-///   muxer can cut 0.5 s HLS segments on keyframes;
-///   MaxKeyFrameInterval backs it up. Cost: 2x keyframes — screen
-///   content is mostly static (small keyframes), and the bitrate
-///   cap absorbs motion spikes as brief quality dips.
+/// - Keyframe forced at least every 1 s (by PTS) so the TS muxer
+///   can cut 1 s HLS segments on keyframes; MaxKeyFrameInterval
+///   backs it up. (fix11 tried 0.5 s keyframes/segments: delay hit
+///   3 s but playback went bursty — see TSMuxer fix12 note.)
 /// - Input throttled to the preset frame rate (30 fps): excess frames
 ///   are dropped, never queued. If the encoder falls behind (too many
 ///   frames in flight), frames drop instead of piling up latency.
@@ -243,7 +242,7 @@ final class VideoEncoder {
         }
 
         let forceKeyframe = lastKeyframePTS == nil
-            || CMTimeGetSeconds(CMTimeSubtract(pts, lastKeyframePTS!)) >= 0.5
+            || CMTimeGetSeconds(CMTimeSubtract(pts, lastKeyframePTS!)) >= 1.0
         if forceKeyframe {
             lastKeyframePTS = pts
         }
@@ -384,8 +383,8 @@ final class VideoEncoder {
         setProperty(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue)
         setProperty(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: preset.videoBitrate))
         setProperty(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: preset.framesPerSecond))
-        setProperty(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: max(1, preset.framesPerSecond / 2)))
-        setProperty(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 0.5))
+        setProperty(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: max(1, preset.framesPerSecond)))
+        setProperty(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 1.0))
         setProperty(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         // fix10: letterbox-fit source frames into the fixed canvas
         // (black bars, aspect preserved) instead of stretching.
