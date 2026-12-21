@@ -177,7 +177,7 @@ final class VideoEncoder {
             presentationTimeStamp: pts,
             duration: CMTime(value: 1, timescale: CMTimeScale(currentPreset.framesPerSecond)),
             frameProperties: frameProperties,
-            sourceFrameRefCon: refCon.toOpaque(),
+            sourceFrameRefcon: refCon.toOpaque(),
             infoFlagsOut: nil)
         if status != noErr {
             refCon.release()

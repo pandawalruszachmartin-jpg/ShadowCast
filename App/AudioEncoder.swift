@@ -326,8 +326,12 @@ final class AudioEncoder {
         let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
         guard frameCount > 0 else { return nil }
 
-        let bufferList = UnsafeMutableAudioBufferListPointer.allocate(maximumBuffers: 2)
-        defer { bufferList.unsafeMutablePointer.deallocate() }
+        let bufferListRaw = UnsafeMutableRawPointer.allocate(
+            byteCount: AudioBufferList.sizeInBytes(maximumBuffers: 2),
+            alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { bufferListRaw.deallocate() }
+        let bufferList = UnsafeMutableAudioBufferListPointer(
+            bufferListRaw.assumingMemoryBound(to: AudioBufferList.self))
         var retainedBlockBuffer: CMBlockBuffer?
         let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sampleBuffer,
