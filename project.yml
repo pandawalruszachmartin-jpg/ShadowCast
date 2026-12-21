@@ -48,6 +48,29 @@ targets:
           - "ShadowCast.entitlements"
     info:
       path: App/Info.plist
+      # XcodeGen regenerates Info.plist from these properties; without
+      # them it writes a default plist (v1.0, no usage descriptions,
+      # no Bonjour services -> Cast discovery finds nothing).
+      properties:
+        CFBundleDisplayName: ShadowCast
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "2"
+        NSScreenCaptureUsageDescription: ShadowCast captures your screen so it can mirror it to your Chromecast on your local Wi-Fi network.
+        NSMicrophoneUsageDescription: ShadowCast only uses the microphone if you turn it on in the system screen-sharing picker, so your voice can be mirrored to the TV with your screen.
+        NSLocalNetworkUsageDescription: ShadowCast uses your local network to find your Chromecast and stream your screen to it.
+        NSBonjourServices:
+          - _googlecast._tcp
+        UIBackgroundModes:
+          - screen-capture
+          - audio
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIRequiresFullScreen: false
     entitlements:
       path: App/ShadowCast.entitlements
     settings:
@@ -55,6 +78,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.zach.shadowcast
         PRODUCT_NAME: ShadowCast
         INFOPLIST_FILE: App/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
         CODE_SIGN_ENTITLEMENTS: App/ShadowCast.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: ""
         ENABLE_PREVIEWS: YES
