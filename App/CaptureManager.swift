@@ -51,6 +51,13 @@ final class CaptureManager: NSObject, ObservableObject {
         var encodedAudioFrames: Int = 0
         var encodedWidth: Int = 0
         var encodedHeight: Int = 0
+        var repeatFrames: Int = 0
+        var lastSegmentAgeSeconds: Double = -1
+        var mediaSequence: Int = 0
+        // fix4 background diagnostics
+        var appState: String = "foreground"
+        var keepAliveActive: Bool = false
+        var lastStreamError: String?
     }
 
     @Published private(set) var state: State = .idle
@@ -60,6 +67,13 @@ final class CaptureManager: NSObject, ObservableObject {
     let streamServer = StreamServer()
     let castManager = CastManager()
     let pipeline = StreamPipeline()
+    /// Silent-audio background keepalive (fix4): without it iOS can
+    /// suspend the app on the Home Screen despite the declared
+    /// `audio` background mode, freezing the stream.
+    let keepAlive = BackgroundKeepAlive()
+    /// Lock-protected last SCStream error, readable from the HTTP
+    /// server queue for /status.
+    let diagnostics = StreamDiagnostics()
 
     /// True once we've told the Chromecast to load this mirroring
     /// session's stream; reset on stop, on session end, and if the
@@ -88,6 +102,14 @@ final class CaptureManager: NSObject, ObservableObject {
         let muxer = pipeline.muxer
         streamServer.playlistProvider = { muxer.playlist() }
         streamServer.segmentProvider = { muxer.segment(sequence: $0) }
+        let pipeline = self.pipeline
+        let keepAlive = self.keepAlive
+        let diagnostics = self.diagnostics
+        streamServer.statusProvider = {
+            pipeline.statusJSONFragment() + ","
+                + keepAlive.statusJSONFragment() + ","
+                + diagnostics.statusJSONFragment()
+        }
         castManager.onLoadFailed = { [weak self] in
             Task { @MainActor in
                 self?.castLoadSent = false
@@ -104,6 +126,8 @@ final class CaptureManager: NSObject, ObservableObject {
         counter.reset()
         stats = Stats()
         castLoadSent = false
+        diagnostics.clear()
+        keepAlive.start()
         pipeline.start(preset: preset)
         streamServer.start()
         presentPicker()
@@ -127,6 +151,7 @@ final class CaptureManager: NSObject, ObservableObject {
             pipeline.stop()
             streamServer.stop()
             castManager.stopPlayback()
+            keepAlive.stop()
             castLoadSent = false
             state = .idle
         }
@@ -134,6 +159,7 @@ final class CaptureManager: NSObject, ObservableObject {
         pipeline.stop()
         streamServer.stop()
         castManager.stopPlayback()
+        keepAlive.stop()
         castLoadSent = false
         state = .idle
         #endif
@@ -152,6 +178,7 @@ final class CaptureManager: NSObject, ObservableObject {
             state = .failed("ScreenCaptureKit requires iOS 27.")
             pipeline.stop()
             streamServer.stop()
+            keepAlive.stop()
             return
         }
         let picker = SCContentSharingPicker.shared
@@ -159,6 +186,7 @@ final class CaptureManager: NSObject, ObservableObject {
             state = .failed("Screen capture is not available on this device.")
             pipeline.stop()
             streamServer.stop()
+            keepAlive.stop()
             return
         }
         var config = SCContentSharingPickerConfiguration()
@@ -202,6 +230,11 @@ final class CaptureManager: NSObject, ObservableObject {
         let pipeline = self.pipeline
         handler.onVideoSample = { pipeline.handleVideo($0) }
         handler.onAudioSample = { pipeline.handleAudio($0) }
+        handler.onStreamStopped = { [weak self] error in
+            Task { @MainActor in
+                self?.handleStreamStopped(error)
+            }
+        }
         let newStream = SCStream(filter: filter, configuration: config, delegate: handler)
         do {
             try newStream.addStreamOutput(
@@ -219,6 +252,7 @@ final class CaptureManager: NSObject, ObservableObject {
             state = .failed("Could not attach stream outputs: \(error.localizedDescription)")
             pipeline.stop()
             streamServer.stop()
+            keepAlive.stop()
             return
         }
 
@@ -246,10 +280,26 @@ final class CaptureManager: NSObject, ObservableObject {
                 stopStatsTimer()
                 pipeline.stop()
                 streamServer.stop()
+                keepAlive.stop()
             }
         }
     }
     #endif
+
+    /// SCStream stopped on its own (fix4: previously only logged, so a
+    /// Home Screen stream death looked like a mysterious freeze).
+    /// We deliberately do NOT auto-re-present the picker: if the user
+    /// stopped sharing from system UI, fighting them is wrong, and the
+    /// picker can't be presented from the background anyway. Instead:
+    /// record the error for UI + /status, and leave the pipeline
+    /// running — frame-repeat keeps segments flowing so the TV holds
+    /// the last frame instead of buffering, and Stop stays available.
+    private func handleStreamStopped(_ error: Error) {
+        diagnostics.recordStreamError(error)
+        NSLog("ShadowCast: SCStream stopped unexpectedly: %@",
+              error.localizedDescription)
+        refreshStats()
+    }
 
     // MARK: - Stats polling
 
@@ -289,6 +339,12 @@ final class CaptureManager: NSObject, ObservableObject {
         stats.encodedAudioFrames = pipelineStats.encodedAudioFrames
         stats.encodedWidth = pipelineStats.encodedWidth
         stats.encodedHeight = pipelineStats.encodedHeight
+        stats.repeatFrames = pipelineStats.repeatFrames
+        stats.lastSegmentAgeSeconds = pipelineStats.lastSegmentAgeSeconds
+        stats.mediaSequence = pipelineStats.mediaSequence
+        stats.appState = keepAlive.appStateLabel
+        stats.keepAliveActive = keepAlive.isActive
+        stats.lastStreamError = diagnostics.lastStreamError
 
         pipeline.tickSilenceFill()
         maybeLoadCast()
@@ -306,7 +362,7 @@ final class CaptureManager: NSObject, ObservableObject {
             return
         }
         guard !castLoadSent,
-              pipeline.muxer.segmentCount >= 2,
+              pipeline.muxer.segmentCount >= 5,
               let url = streamServer.streamURL else { return }
         if castManager.load(streamURL: url) {
             castLoadSent = true
@@ -336,6 +392,7 @@ extension CaptureManager: SCContentSharingPickerObserver {
                 state = .idle
                 pipeline.stop()
                 streamServer.stop()
+                keepAlive.stop()
             }
         }
     }
@@ -345,6 +402,7 @@ extension CaptureManager: SCContentSharingPickerObserver {
             state = .failed("Picker failed to start: \(error.localizedDescription)")
             pipeline.stop()
             streamServer.stop()
+            keepAlive.stop()
         }
     }
 }
@@ -399,6 +457,48 @@ final class SampleCounter {
     }
 }
 
+// MARK: - Stream diagnostics (thread-safe)
+
+/// Last SCStream error, written from the stream delegate queue / main
+/// actor, read by the stats UI and the HTTP server's /status.
+final class StreamDiagnostics {
+    private let lock = NSLock()
+    private var errorText: String?
+    private var stoppedCount = 0
+
+    func recordStreamError(_ error: Error) {
+        lock.lock()
+        let nsError = error as NSError
+        errorText = "\(error.localizedDescription) [\(nsError.domain) \(nsError.code)]"
+        stoppedCount += 1
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        errorText = nil
+        stoppedCount = 0
+        lock.unlock()
+    }
+
+    var lastStreamError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return errorText
+    }
+
+    func statusJSONFragment() -> String {
+        lock.lock()
+        let text = errorText
+        let count = stoppedCount
+        lock.unlock()
+        let escaped = (text ?? "")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"streamStoppedCount\":\(count),\"lastStreamError\":\"\(escaped)\""
+    }
+}
+
 // MARK: - ScreenCaptureKit sample handler
 
 #if canImport(ScreenCaptureKit)
@@ -411,6 +511,9 @@ final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
     var onVideoSample: ((CMSampleBuffer) -> Void)?
     /// Called on the audio sample queue for each app-audio buffer.
     var onAudioSample: ((CMSampleBuffer) -> Void)?
+    /// Called when SCStream stops on its own (error, user stop via
+    /// system UI, content removed, ...). fix4: surfaced, not just logged.
+    var onStreamStopped: ((Error) -> Void)?
 
     init(counter: SampleCounter) {
         self.counter = counter
@@ -442,9 +545,8 @@ final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        // TODO(M4): surface this in CaptureManager state and attempt
-        // recovery instead of only logging.
         NSLog("ShadowCast: SCStream stopped with error: %@", error.localizedDescription)
+        onStreamStopped?(error)
     }
 }
 #endif

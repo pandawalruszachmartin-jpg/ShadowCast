@@ -18,7 +18,7 @@ import Foundation
 ///     segmentStart + ~1 s closes the segment and opens the next.
 ///     At close, frames are sorted by PTS and packetized (PAT, PMT, then
 ///     PES packets), so small audio/video arrival skew doesn't matter.
-///   - Last ~8 segments live in a ring buffer; playlist() renders the
+///   - Last ~20 segments live in a ring buffer; playlist() renders the
 ///     live HLS playlist. Rotation/format changes close the segment and
 ///     flag the next one with EXT-X-DISCONTINUITY.
 ///
@@ -61,7 +61,11 @@ final class TSMuxer {
     private var segments: [Segment] = []
     private var nextSequence = 0
     private var totalProduced = 0
-    private let maxSegments = 8
+    /// 20 s of segments: the receiver buffers ~6 s (M0) and may lag
+    /// further during a stall; an 8-segment ring could evict segments
+    /// it still needs, turning a hiccup into permanent buffering.
+    private let maxSegments = 20
+    private var lastSegmentClosedAt: Date?
 
     /// Host-clock seconds of the first video frame; nil until streaming.
     private var originSeconds: Double?
@@ -108,7 +112,7 @@ final class TSMuxer {
         if let start = currentSegmentStart90 {
             let elapsed = Double(pts90 - start) / 90_000.0
             if frame.isKeyframe && elapsed >= segmentDuration * 0.95 {
-                closeSegmentLocked(duration: elapsed)
+                closeSegmentLocked(duration: elapsed, cutoff90: pts90)
                 openSegmentLocked(start90: pts90)
                 currentFrames.append(videoFrame)
                 return
@@ -138,8 +142,13 @@ final class TSMuxer {
         guard let pts90 = convert(ptsSeconds), pts90 >= 0 else { return }
         let audioFrame = Frame(isVideo: false, pts90: pts90, isKeyframe: false,
                                payload: Self.adtsFrame(frame.data))
-        if currentSegmentStart90 != nil {
-            currentFrames.append(audioFrame)
+        if let start = currentSegmentStart90 {
+            // Drop audio that belongs to an already-closed segment
+            // (lagging >0.5 s behind this segment's start): including
+            // it would make PTS go backwards across the boundary.
+            if pts90 >= start - 45_000 {
+                currentFrames.append(audioFrame)
+            }
         } else if pendingAudio.count < 200 {
             pendingAudio.append(audioFrame)
         }
@@ -175,6 +184,7 @@ final class TSMuxer {
         pendingAudio.removeAll()
         pendingAudioRaw.removeAll()
         lastVideoPTS90 = 0
+        lastSegmentClosedAt = nil
         continuity.removeAll()
         lock.unlock()
     }
@@ -202,8 +212,23 @@ final class TSMuxer {
         pendingAudio.removeAll()
     }
 
-    private func closeSegmentLocked(duration: Double) {
-        let frames = currentFrames.sorted { a, b in
+    private func closeSegmentLocked(duration: Double, cutoff90: Int64? = nil) {
+        // Audio stamped at/after the next segment's start (silence-fill
+        // runs up to the video edge, so this happens routinely) belongs
+        // to the next segment, not this one — carry it over instead of
+        // letting segment PTS ranges overlap.
+        var carryover: [Frame] = []
+        var ownFrames = currentFrames
+        if let cutoff90 {
+            ownFrames = currentFrames.filter { frame in
+                if !frame.isVideo && frame.pts90 >= cutoff90 {
+                    carryover.append(frame)
+                    return false
+                }
+                return true
+            }
+        }
+        let frames = ownFrames.sorted { a, b in
             if a.pts90 != b.pts90 { return a.pts90 < b.pts90 }
             return a.isVideo && !b.isVideo
         }
@@ -242,6 +267,10 @@ final class TSMuxer {
         if segments.count > maxSegments {
             segments.removeFirst(segments.count - maxSegments)
         }
+        lastSegmentClosedAt = Date()
+        // Carryover audio waits in pendingAudio; openSegmentLocked
+        // merges it into the next segment.
+        pendingAudio.append(contentsOf: carryover)
         currentFrames = []
         currentSegmentStart90 = nil
         currentSegmentDiscontinuity = false
@@ -267,6 +296,10 @@ final class TSMuxer {
             "#EXT-X-TARGETDURATION:\(max(1, Int(ceil(maxDuration))))",
             "#EXT-X-MEDIA-SEQUENCE:\(segments.first?.sequence ?? nextSequence)",
             "#EXT-X-INDEPENDENT-SEGMENTS",
+            // Start ~3 s behind the live edge: production is real-time,
+            // so starting at the edge leaves zero cushion and any jitter
+            // becomes a stall the stream can never catch up from.
+            "#EXT-X-START:TIME-OFFSET=-3.0,PRECISE=NO",
         ]
         for segment in segments {
             if segment.discontinuity {
@@ -296,6 +329,22 @@ final class TSMuxer {
         lock.lock()
         defer { lock.unlock() }
         return totalProduced
+    }
+
+    /// Seconds since the last segment closed; -1 if none yet.
+    /// Healthy streaming keeps this under ~1.5 s.
+    var lastSegmentAgeSeconds: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let lastSegmentClosedAt else { return -1 }
+        return Date().timeIntervalSince(lastSegmentClosedAt)
+    }
+
+    /// Sequence number of the oldest segment in the playlist.
+    var mediaSequence: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return segments.first?.sequence ?? nextSequence
     }
 
     // MARK: - Pure TS packet builders (mirrored by off-device tests)

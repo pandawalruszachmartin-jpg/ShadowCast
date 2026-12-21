@@ -34,6 +34,8 @@ final class StreamServer: ObservableObject {
     /// queue reads them outside the main actor.
     nonisolated(unsafe) var playlistProvider: (() -> String)?
     nonisolated(unsafe) var segmentProvider: ((Int) -> Data?)?
+    /// Extra JSON fields (no braces) for /status diagnostics.
+    nonisolated(unsafe) var statusProvider: (() -> String)?
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "shadowcast.http", qos: .userInitiated)
@@ -153,7 +155,14 @@ final class StreamServer: ObservableObject {
                                          body: Data("not found\n".utf8))
         }
 
-        connection.send(content: response, completion: .contentProcessed { _ in
+        // HEAD gets headers only (Content-Length still describes the
+        // body a GET would return).
+        var wireData = response
+        if method == "HEAD",
+           let headerEnd = response.range(of: Data("\r\n\r\n".utf8)) {
+            wireData = response[..<headerEnd.upperBound]
+        }
+        connection.send(content: wireData, completion: .contentProcessed { _ in
             connection.cancel()
         })
     }
@@ -169,9 +178,9 @@ final class StreamServer: ObservableObject {
     private nonisolated func statusJSON() -> String {
         let playlist = playlistProvider?() ?? ""
         let segmentLines = playlist.split(separator: "\n").filter { $0.hasSuffix(".ts") }.count
-        return """
-        {"app":"ShadowCast","streaming":\(segmentProvider != nil),"segmentsInPlaylist":\(segmentLines),"playlist":"/\(token)/live.m3u8"}
-        """
+let extra = statusProvider?() ?? ""
+        let extraField = extra.isEmpty ? "" : "," + extra
+        return "{\"app\":\"ShadowCast\",\"streaming\":\(segmentProvider != nil),\"segmentsInPlaylist\":\(segmentLines),\"playlist\":\"/\(token)/live.m3u8\"\(extraField)}"
     }
 
     // MARK: - Helpers

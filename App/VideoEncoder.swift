@@ -100,7 +100,18 @@ final class VideoEncoder {
 
     func encode(sampleBuffer: CMSampleBuffer) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        encode(pixelBuffer: pixelBuffer,
+               pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    }
+
+    /// Encode one pixel buffer at an explicit PTS. Also used by the
+    /// pipeline's frame-repeat timer: ScreenCaptureKit only delivers
+    /// frames on screen change, so a static screen would otherwise
+    /// starve the muxer (no keyframes -> no segment cuts -> receiver
+    /// buffers forever). Re-encoding the last frame at ~10 fps with
+    /// advancing PTS keeps segments cutting every ~1 s; identical
+    /// content compresses to almost nothing between keyframes.
+    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime) {
         let sourceWidth = CVPixelBufferGetWidth(pixelBuffer)
         let sourceHeight = CVPixelBufferGetHeight(pixelBuffer)
         guard sourceWidth > 0, sourceHeight > 0, pts.isValid else { return }

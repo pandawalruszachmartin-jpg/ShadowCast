@@ -74,8 +74,24 @@ struct ContentView: View {
             statRow("Encoded size", encodedSizeText)
             statRow("Encoded audio", "\(capture.stats.encodedAudioFrames) frames")
             statRow("HLS segments", "\(capture.stats.segmentsProduced) made · \(capture.stats.segmentsBuffered) buffered")
+            statRow("Last segment", lastSegmentText)
+            statRow("Playlist seq", "\(capture.stats.mediaSequence)")
+            statRow("Repeat frames", "\(capture.stats.repeatFrames)")
             statRow("Stream server", capture.streamServer.isRunning ? "Running" : "Stopped")
             statRow("Cast", capture.castManager.state.label)
+            statRow("App state", capture.stats.appState)
+            statRow("Keepalive", capture.stats.keepAliveActive ? "Active (silent audio)" : "Off")
+            if let streamError = capture.stats.lastStreamError {
+                HStack(alignment: .top) {
+                    Text("Stream error").foregroundColor(.gray)
+                    Spacer()
+                    Text(streamError)
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.red)
+                        .multilineTextAlignment(.trailing)
+                }
+                .font(.subheadline)
+            }
         }
         .padding(16)
         .background(Color.white.opacity(0.06))
@@ -89,6 +105,11 @@ struct ContentView: View {
         case .failed: return .red
         case .idle: return .gray
         }
+    }
+
+    private var lastSegmentText: String {
+        let age = capture.stats.lastSegmentAgeSeconds
+        return age < 0 ? "—" : String(format: "%.1f s ago", age)
     }
 
     private var frameSizeText: String {
