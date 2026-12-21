@@ -207,7 +207,7 @@ extension CastManager: GCKRequestDelegate {
     }
 
     nonisolated func request(_ request: GCKRequest, didFailWithError error: GCKError) {
-        let message = "\(error.localizedDescription) [code \(error.code.rawValue)]"
+        let message = "\(error.localizedDescription) [code \(error.code)]"
         Task { @MainActor in
             NSLog("ShadowCast: Cast load failed: %@", message)
             lastLoadError = message
