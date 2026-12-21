@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+		ScreenCaptureKit on iOS 27 requires the screen-recording entitlement
+		(Apple's iOS sample sets this and calls for a signing team).
+
+		UNPROVEN: whether a free personal team / AltStore-style sideloading
+		can provision this entitlement, or whether it gets stripped at sign
+		time. If it strips, capture will fail at runtime with a missing-
+		entitlements error and the paid Apple Developer Program + TestFlight
+		route becomes required. See README "Signing / install routes".
+	-->
+	<key>com.apple.developer.screen-recording</key>
+	<true/>
+</dict>
+</plist>

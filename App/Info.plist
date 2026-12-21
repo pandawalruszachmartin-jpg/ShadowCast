@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>ShadowCast</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+
+	<!-- ScreenCaptureKit (iOS 27): why we capture the screen -->
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>ShadowCast captures your screen so it can mirror it to your Chromecast on your local Wi-Fi network.</string>
+
+	<!-- Microphone is optional and only used if you enable it in the system picker -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ShadowCast only uses the microphone if you turn it on in the system screen-sharing picker, so your voice can be mirrored to the TV with your screen.</string>
+
+	<!-- Google Cast discovery on the local network (M3) -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>ShadowCast uses your local network to find your Chromecast and stream your screen to it.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_googlecast._tcp</string>
+	</array>
+
+	<!-- Keep capturing + serving while another app is frontmost -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>screen-capture</string>
+		<string>audio</string>
+	</array>
+
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UIRequiresFullScreen</key>
+	<false/>
+</dict>
+</plist>

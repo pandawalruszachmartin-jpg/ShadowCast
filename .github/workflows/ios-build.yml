@@ -1,0 +1,72 @@
+# ShadowCast iOS compile check.
+#
+# Zach has no Mac, so this workflow borrows one: a GitHub-hosted macOS
+# runner with Xcode 27 generates the Xcode project (XcodeGen) and builds
+# the app unsigned for a generic iOS device. This proves the code compiles
+# against the real iOS 27 SDK. It does NOT produce an installable app —
+# signing/install routes are in the README.
+#
+# Runner choice matters: the deployment target is iOS 27.0, which needs
+# the Xcode 27 SDK. The `macos-26` / `macos-latest` images default to
+# Xcode 26.x and cannot build for iOS 27. `xcode-27` is GitHub's
+# Xcode 27 image (public preview as of Dec 2026, default Xcode 27.1).
+# If that label ever disappears, check the runner-images README for the
+# current label that ships Xcode 27:
+# https://github.com/actions/runner-images/tree/main/images/macos
+
+name: iOS Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    name: Build (unsigned, generic iOS device)
+    runs-on: xcode-27
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          echo "--- Installed Xcodes ---"
+          ls -d /Applications/Xcode*.app || true
+          echo "--- SDKs ---"
+          xcodebuild -showsdks | grep -i iphone || true
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+          ls -la
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project ShadowCast.xcodeproj \
+            -scheme ShadowCast \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            2>&1 | tee build.log
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore

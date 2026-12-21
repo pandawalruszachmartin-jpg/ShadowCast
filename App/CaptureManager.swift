@@ -1,0 +1,369 @@
+import Combine
+import CoreMedia
+import Foundation
+
+#if canImport(ScreenCaptureKit)
+import ScreenCaptureKit
+#endif
+
+/// Owns the mirroring session: ScreenCaptureKit capture (iOS 27), the local
+/// HLS stream server, and (from M2/M3) the encoder/muxer/Cast pipeline.
+///
+/// Everything ScreenCaptureKit-specific is wrapped in
+/// `#if canImport(ScreenCaptureKit)` because the iOS Simulator SDK may omit
+/// the framework. On a device SDK (what CI builds against) the real code
+/// compiles; in the Simulator the app still builds and shows a clear
+/// "unavailable" state instead of failing to compile.
+@MainActor
+final class CaptureManager: NSObject, ObservableObject {
+
+    enum State: Equatable {
+        case idle
+        case presentingPicker
+        case capturing
+        case stopping
+        case failed(String)
+
+        var label: String {
+            switch self {
+            case .idle: return "Idle"
+            case .presentingPicker: return "Waiting for system picker…"
+            case .capturing: return "Capturing"
+            case .stopping: return "Stopping…"
+            case .failed(let message): return "Failed: \(message)"
+            }
+        }
+    }
+
+    struct Stats: Equatable {
+        var videoFrames: Int = 0
+        var audioBuffers: Int = 0
+        var microphoneBuffers: Int = 0
+        var framesPerSecond: Double = 0
+        var frameWidth: Int = 0
+        var frameHeight: Int = 0
+        var startedAt: Date?
+    }
+
+    @Published private(set) var state: State = .idle
+    @Published private(set) var stats = Stats()
+    @Published var preset: QualityPreset = .balanced
+
+    let streamServer = StreamServer()
+    let castManager = CastManager()
+
+    /// Thread-safe counters written from ScreenCaptureKit's sample queues.
+    private let counter = SampleCounter()
+    private var statsTimer: Timer?
+    private var lastFPSCount = 0
+    private var lastFPSTime = Date()
+
+    #if canImport(ScreenCaptureKit)
+    private var stream: SCStream?
+    private var sampleHandler: SampleHandler?
+    #endif
+
+    var isCapturing: Bool { state == .capturing }
+    var isBusy: Bool { state == .presentingPicker || state == .stopping }
+
+    // MARK: - Public control
+
+    /// Start mirroring: bring the stream server up, then present the system
+    /// content-sharing picker for full-display capture.
+    func startMirroring() {
+        guard state == .idle || isFailed else { return }
+        counter.reset()
+        stats = Stats()
+        streamServer.start()
+        presentPicker()
+    }
+
+    /// Stop capture and shut the stream server down.
+    func stopMirroring() {
+        guard state == .capturing || state == .presentingPicker else { return }
+        state = .stopping
+        stopStatsTimer()
+        #if canImport(ScreenCaptureKit)
+        let streamToStop = stream
+        stream = nil
+        sampleHandler = nil
+        SCContentSharingPicker.shared.remove(self)
+        SCContentSharingPicker.shared.isActive = false
+        Task {
+            if let streamToStop {
+                try? await streamToStop.stopCapture()
+            }
+            streamServer.stop()
+            castManager.stop()
+            state = .idle
+        }
+        #else
+        streamServer.stop()
+        castManager.stop()
+        state = .idle
+        #endif
+    }
+
+    private var isFailed: Bool {
+        if case .failed = state { return true }
+        return false
+    }
+
+    // MARK: - Picker
+
+    private func presentPicker() {
+        #if canImport(ScreenCaptureKit)
+        guard #available(iOS 27, *) else {
+            state = .failed("ScreenCaptureKit requires iOS 27.")
+            streamServer.stop()
+            return
+        }
+        let picker = SCContentSharingPicker.shared
+        guard picker.isAvailable else {
+            state = .failed("Screen capture is not available on this device.")
+            streamServer.stop()
+            return
+        }
+        var config = SCContentSharingPickerConfiguration()
+        // Let the user decide about the microphone in the system sheet.
+        // Camera overlay is not supported for full-display capture.
+        config.showsMicrophoneControl = true
+        picker.defaultConfiguration = config
+        picker.add(self)
+        picker.isActive = true
+        state = .presentingPicker
+        picker.present()
+        #else
+        state = .failed("ScreenCaptureKit is not in this build (Simulator SDK?). Run on a real iPhone.")
+        streamServer.stop()
+        #endif
+    }
+
+    // MARK: - Stream lifecycle
+
+    #if canImport(ScreenCaptureKit)
+    @available(iOS 27, *)
+    private func startStream(filter: SCContentFilter) {
+        // Tear down any previous stream before starting a new one.
+        let previous = stream
+        stream = nil
+        sampleHandler = nil
+
+        let config = SCStreamConfiguration()
+        // Capture at native resolution in M1 (width/height default to the
+        // captured content's size on iOS). The encoder stage (M2) fits
+        // frames into the preset bounding box. Deliberately NOT setting
+        // minimumFrameInterval / pixelFormat / queueDepth / captureMicrophone:
+        // those are macOS-only properties and would not compile for iOS.
+        config.capturesAudio = true
+        config.sampleRate = 48_000
+        config.channelCount = 2
+        config.excludesCurrentProcessAudio = true
+
+        let handler = SampleHandler(counter: counter)
+        let newStream = SCStream(filter: filter, configuration: config, delegate: handler)
+        do {
+            try newStream.addStreamOutput(
+                handler, type: .screen,
+                sampleHandlerQueue: DispatchQueue(label: "shadowcast.video", qos: .userInteractive))
+            try newStream.addStreamOutput(
+                handler, type: .audio,
+                sampleHandlerQueue: DispatchQueue(label: "shadowcast.audio", qos: .userInteractive))
+            if filter.isMicrophoneEnabled {
+                try newStream.addStreamOutput(
+                    handler, type: .microphone,
+                    sampleHandlerQueue: DispatchQueue(label: "shadowcast.mic", qos: .userInteractive))
+            }
+        } catch {
+            state = .failed("Could not attach stream outputs: \(error.localizedDescription)")
+            streamServer.stop()
+            return
+        }
+
+        stream = newStream
+        sampleHandler = handler
+        stats.startedAt = Date()
+        lastFPSCount = 0
+        lastFPSTime = Date()
+        startStatsTimer()
+
+        Task {
+            if let previous {
+                try? await previous.stopCapture()
+            }
+            do {
+                try await newStream.startCapture()
+                state = .capturing
+                // M3: once segments are flowing, hand the stream URL to the
+                // Chromecast via castManager.load(streamURL:).
+            } catch {
+                // A missing-entitlements error here (SCStreamError -3803)
+                // would mean free-team signing stripped
+                // com.apple.developer.screen-recording. See README.
+                state = .failed("Capture failed to start: \(error.localizedDescription)")
+                stopStatsTimer()
+                streamServer.stop()
+            }
+        }
+    }
+    #endif
+
+    // MARK: - Stats polling
+
+    private func startStatsTimer() {
+        stopStatsTimer()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshStats()
+            }
+        }
+    }
+
+    private func stopStatsTimer() {
+        statsTimer?.invalidate()
+        statsTimer = nil
+    }
+
+    private func refreshStats() {
+        let snap = counter.snapshot()
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastFPSTime)
+        if elapsed >= 0.9 {
+            stats.framesPerSecond = Double(snap.videoFrames - lastFPSCount) / elapsed
+            lastFPSCount = snap.videoFrames
+            lastFPSTime = now
+        }
+        stats.videoFrames = snap.videoFrames
+        stats.audioBuffers = snap.audioBuffers
+        stats.microphoneBuffers = snap.microphoneBuffers
+        stats.frameWidth = snap.frameWidth
+        stats.frameHeight = snap.frameHeight
+    }
+}
+
+// MARK: - Picker observer
+
+#if canImport(ScreenCaptureKit)
+extension CaptureManager: SCContentSharingPickerObserver {
+    func contentSharingPicker(_ picker: SCContentSharingPicker,
+                              didUpdateWith filter: SCContentFilter,
+                              for stream: SCStream?) {
+        Task { @MainActor in
+            if #available(iOS 27, *) {
+                startStream(filter: filter)
+            }
+        }
+    }
+
+    func contentSharingPicker(_ picker: SCContentSharingPicker,
+                              didCancelFor stream: SCStream?) {
+        Task { @MainActor in
+            // Only treat cancel as "back to idle" if we never started.
+            if state == .presentingPicker {
+                state = .idle
+                streamServer.stop()
+            }
+        }
+    }
+}
+#endif
+
+// MARK: - Sample counting (thread-safe)
+
+/// Lock-protected counters. ScreenCaptureKit delivers sample buffers on
+/// background queues; the UI polls snapshots on the main actor.
+final class SampleCounter {
+    struct Snapshot {
+        var videoFrames = 0
+        var audioBuffers = 0
+        var microphoneBuffers = 0
+        var frameWidth = 0
+        var frameHeight = 0
+    }
+
+    private let lock = NSLock()
+    private var value = Snapshot()
+
+    func reset() {
+        lock.lock()
+        value = Snapshot()
+        lock.unlock()
+    }
+
+    func recordVideo(width: Int, height: Int) {
+        lock.lock()
+        value.videoFrames += 1
+        value.frameWidth = width
+        value.frameHeight = height
+        lock.unlock()
+    }
+
+    func recordAudio() {
+        lock.lock()
+        value.audioBuffers += 1
+        lock.unlock()
+    }
+
+    func recordMicrophone() {
+        lock.lock()
+        value.microphoneBuffers += 1
+        lock.unlock()
+    }
+
+    func snapshot() -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+// MARK: - ScreenCaptureKit sample handler
+
+#if canImport(ScreenCaptureKit)
+/// Receives sample buffers from SCStream. M1 only counts them (proving
+/// capture works and measuring real frame size/fps). M2 forwards video
+/// buffers to VideoEncoder and audio buffers to AudioEncoder from here.
+final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let counter: SampleCounter
+
+    /// M2 hook: called on the video sample queue for each screen frame.
+    var onVideoSample: ((CMSampleBuffer) -> Void)?
+    /// M2 hook: called on the audio sample queue for each app-audio buffer.
+    var onAudioSample: ((CMSampleBuffer) -> Void)?
+
+    init(counter: SampleCounter) {
+        self.counter = counter
+        super.init()
+    }
+
+    func stream(_ stream: SCStream,
+                didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+                of outputType: SCStreamOutputType) {
+        guard sampleBuffer.isValid else { return }
+        switch outputType {
+        case .screen:
+            var width = 0
+            var height = 0
+            if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                width = CVPixelBufferGetWidth(pixelBuffer)
+                height = CVPixelBufferGetHeight(pixelBuffer)
+            }
+            counter.recordVideo(width: width, height: height)
+            onVideoSample?(sampleBuffer)
+        case .audio:
+            counter.recordAudio()
+            onAudioSample?(sampleBuffer)
+        case .microphone:
+            counter.recordMicrophone()
+        @unknown default:
+            break
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        // TODO(M4): surface this in CaptureManager state and attempt
+        // recovery instead of only logging.
+        NSLog("ShadowCast: SCStream stopped with error: %@", error.localizedDescription)
+    }
+}
+#endif

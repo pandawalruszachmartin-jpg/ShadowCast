@@ -1,0 +1,72 @@
+# ShadowCast — XcodeGen project spec.
+#
+# Zach has no Mac, so the .xcodeproj is never authored by hand: CI runs
+# `xcodegen generate` on a cloud Mac and builds the result. To regenerate
+# locally on any Mac:  brew install xcodegen && xcodegen generate
+#
+# NOTE on the Cast SDK: Google now ships an official Swift Package
+# (https://github.com/googlecast/google-cast-ios-sdk, product
+# GoogleCastDynamic, 4.8.6+). It is deliberately NOT a dependency yet —
+# M1 is a compile check, and compile safety wins. CastManager.swift defines
+# the interface it will plug into at M3. When adding it, this file gets:
+#
+#   packages:
+#     GoogleCast:
+#       url: https://github.com/googlecast/google-cast-ios-sdk
+#       from: 4.8.6
+#   targets:
+#     ShadowCast:
+#       dependencies:
+#         - package: GoogleCast
+#           product: GoogleCastDynamic
+
+name: ShadowCast
+
+options:
+  bundleIdPrefix: com.zach
+  deploymentTarget:
+    iOS: "27.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+    TARGETED_DEVICE_FAMILY: "1"        # iPhone only
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # Signing is handled outside CI for now (TestFlight or sideloading).
+    # The CI compile check passes CODE_SIGNING_ALLOWED=NO explicitly.
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  ShadowCast:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - "Info.plist"
+          - "ShadowCast.entitlements"
+    info:
+      path: App/Info.plist
+    entitlements:
+      path: App/ShadowCast.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zach.shadowcast
+        PRODUCT_NAME: ShadowCast
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/ShadowCast.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        ENABLE_PREVIEWS: YES
+
+schemes:
+  ShadowCast:
+    build:
+      targets:
+        ShadowCast: all
+    run:
+      config: Debug
+    archive:
+      config: Release
