@@ -74,6 +74,7 @@ struct ContentView: View {
             statRow("Audio buffers", "\(capture.stats.audioBuffers)")
             statRow("Mic buffers", "\(capture.stats.microphoneBuffers)")
             statRow("Encoded video", "\(capture.stats.encodedVideoFrames) frames")
+            statRow("Encode rate", String(format: "%.1f fps", capture.stats.encodedFramesPerSecond))
             statRow("Encoded size", encodedSizeText)
             statRow("Encoder", encoderText)
             statRow("Encoded audio", "\(capture.stats.encodedAudioFrames) frames")
@@ -151,7 +152,7 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
-            Text("Auto detects rotation. Force Landscape if detection fails.")
+            Text("Auto detects rotation. Land L / Land R force a sideways direction if detection fails.")
                 .font(.caption)
                 .foregroundColor(.gray)
         }

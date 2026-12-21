@@ -65,6 +65,9 @@ final class CaptureManager: NSObject, ObservableObject {
         var discontinuityCount: Int = 0
         var lastSegmentDuration: Double = 0
         var castLoadCount: Int = 0
+        // fix10: encoded fps; <30 while screen moves = encoder
+        // below realtime (latency grows). Compare Segment rate ~1.
+        var encodedFramesPerSecond: Double = 0
         var lastCastError: String?
         var keepAlivePlaying: Bool = false
         // fix6 encoder diagnostics
@@ -84,7 +87,7 @@ final class CaptureManager: NSObject, ObservableObject {
     @Published private(set) var state: State = .idle
     @Published private(set) var stats = Stats()
     @Published var preset: QualityPreset = .balanced
-    /// fix8 manual orientation escape hatch (Auto/Portrait/Landscape).
+    /// fix8/fix10 manual orientation escape hatch (Auto/Portrait/Land L/Land R).
     @Published var orientationOverride: StreamPipeline.OrientationOverride = .auto {
         didSet { pipeline.setOrientationOverride(orientationOverride) }
     }
@@ -111,15 +114,12 @@ final class CaptureManager: NSObject, ObservableObject {
     /// backoff, onLoadFailed + the 0.5 s stats tick = reload loop,
     /// and every reload restarts receiver playback (picture jumps).
     private var castRetryAfter = Date.distantPast
-    /// fix9: aspect class (landscape?) of the stream as last loaded
-    /// on the receiver. The Default Media Receiver locks its display
-    /// aspect from the initial load: encoder switching to landscape
-    /// dims (1920×886 on High, confirmed on-device) still displayed
-    /// smashed into the portrait pillarbox. On aspect-class change
-    /// we reload the same URL so the receiver re-reads resolution.
-    private var castLoadedLandscape: Bool?
-    private var lastCastLoadAt = Date.distantPast
+    // fix10: fix9's aspect-change Cast reload removed. It did not
+    // break the receiver's aspect lock on-device and each reload
+    // rebuffers (lag). Fixed canvas means resolution never changes,
+    // so there is nothing to reload for.
     private var lastRateSegments = 0
+    private var lastRateEncoded = 0
     private var lastRateAudioBuffers = 0
 
     /// Thread-safe counters written from ScreenCaptureKit's sample queues.
@@ -171,8 +171,8 @@ final class CaptureManager: NSObject, ObservableObject {
         stats = Stats()
         castLoadSent = false
         castRetryAfter = .distantPast
-        castLoadedLandscape = nil
         lastRateSegments = 0
+        lastRateEncoded = 0
         lastRateAudioBuffers = 0
         diagnostics.clear()
         // fix5: keepalive starts when capture actually starts (see
@@ -272,11 +272,28 @@ final class CaptureManager: NSObject, ObservableObject {
         sampleHandler = nil
 
         let config = SCStreamConfiguration()
-        // Capture at native resolution in M1 (width/height default to the
-        // captured content's size on iOS). The encoder stage (M2) fits
-        // frames into the preset bounding box. Deliberately NOT setting
-        // minimumFrameInterval / pixelFormat / queueDepth / captureMicrophone:
-        // those are macOS-only properties and would not compile for iOS.
+        // fix10 latency: request preset-sized capture instead of
+        // native 1170×2532. Buffer stays portrait-dimensioned; size
+        // it so the ROTATED landscape frame exactly fills canvas
+        // width: captureHeight = canvasWidth, captureWidth from
+        // native aspect (Balanced: ~592×1280, 0.76 MP vs 2.96 MP —
+        // transpose and VT scaling get ~4x less work; portrait
+        // content is still oversampled vs its 332×720 canvas slot).
+        // SCStreamConfiguration width/height exist on iOS (header:
+        // iOS default is native resolution, capped at native). If
+        // iOS ignores them, Frame size stats will show native and
+        // everything still works, just slower.
+        // Deliberately NOT setting minimumFrameInterval /
+        // pixelFormat / queueDepth / captureMicrophone: macOS-only.
+        let native = UIScreen.main.nativeBounds.size
+        if native.width > 0, native.height > 0 {
+            let captureHeight = preset.canvasWidth
+            var captureWidth = Int((Double(captureHeight)
+                * Double(native.width) / Double(native.height)).rounded())
+            captureWidth = max(2, captureWidth - (captureWidth % 2))
+            config.width = captureWidth
+            config.height = captureHeight
+        }
         config.capturesAudio = true
         config.sampleRate = 48_000
         config.channelCount = 2
@@ -392,6 +409,9 @@ final class CaptureManager: NSObject, ObservableObject {
             lastRateSegments = produced
             stats.audioBuffersPerSecond = Double(snap.audioBuffers - lastRateAudioBuffers) / elapsed
             lastRateAudioBuffers = snap.audioBuffers
+            let encoded = pipeline.stats.encodedVideoFrames
+            stats.encodedFramesPerSecond = Double(encoded - lastRateEncoded) / elapsed
+            lastRateEncoded = encoded
             lastFPSTime = now
         }
         stats.videoFrames = snap.videoFrames
@@ -441,7 +461,7 @@ final class CaptureManager: NSObject, ObservableObject {
     }
 
     /// Forgiving Cast flow, checked ~2x/second while capturing: once a
-    /// Cast session is connected AND at least 2 segments are buffered
+    /// Cast session is connected AND at least 3 segments are buffered
     /// AND we know our LAN stream URL, tell the TV to load it. Covers
     /// both orders (Cast first or mirroring first). If the session
     /// drops, castLoadSent resets so a reconnect reloads.
@@ -449,39 +469,17 @@ final class CaptureManager: NSObject, ObservableObject {
         guard state == .capturing else { return }
         if !castManager.isConnected {
             castLoadSent = false
-            castLoadedLandscape = nil
             return
-        }
-        // fix9 aspect-change reload: encoded dims are the ground
-        // truth for what segments now contain. If the aspect class
-        // flipped since the receiver loaded, force a fresh load
-        // (same URL) after a short delay so at least one segment at
-        // the new dims + discontinuity is in the playlist. Debounce:
-        // at most one reload per 5 s (rapid flipping settles first);
-        // castRetryAfter doubles as the delay gate, and the existing
-        // onLoadFailed backoff (10 s) still applies on failure.
-        let encW = pipeline.stats.encodedWidth
-        let encH = pipeline.stats.encodedHeight
-        if castLoadSent, encW > 0, encH > 0,
-           let loadedLandscape = castLoadedLandscape,
-           (encW > encH) != loadedLandscape {
-            castLoadSent = false
-            let earliest = max(Date().addingTimeInterval(2),
-                               lastCastLoadAt.addingTimeInterval(5))
-            if earliest > castRetryAfter { castRetryAfter = earliest }
-            NSLog("ShadowCast: aspect class changed (encoded %dx%d), reloading Cast",
-                  encW, encH)
         }
         guard !castLoadSent,
               Date() >= castRetryAfter,
-              pipeline.muxer.segmentCount >= 5,
+              // fix10 latency: cushion 3 (was 5). EXT-X-START -2
+              // needs 2 segments behind the live edge; 3 leaves one
+              // spare without letting the receiver sit 5+ s deep.
+              pipeline.muxer.segmentCount >= 3,
               let url = streamServer.streamURL else { return }
         if castManager.load(streamURL: url) {
             castLoadSent = true
-            lastCastLoadAt = Date()
-            if encW > 0, encH > 0 {
-                castLoadedLandscape = encW > encH
-            }
         }
     }
 }

@@ -18,7 +18,7 @@ import Foundation
 ///     segmentStart + ~1 s closes the segment and opens the next.
 ///     At close, frames are sorted by PTS and packetized (PAT, PMT, then
 ///     PES packets), so small audio/video arrival skew doesn't matter.
-///   - Last ~20 segments live in a ring buffer; playlist() renders the
+///   - Last ~10 segments live in a ring buffer; playlist() renders the
 ///     live HLS playlist. Rotation/format changes close the segment and
 ///     flag the next one with EXT-X-DISCONTINUITY.
 ///
@@ -61,10 +61,12 @@ final class TSMuxer {
     private var segments: [Segment] = []
     private var nextSequence = 0
     private var totalProduced = 0
-    /// 20 s of segments: the receiver buffers ~6 s (M0) and may lag
-    /// further during a stall; an 8-segment ring could evict segments
-    /// it still needs, turning a hiccup into permanent buffering.
-    private let maxSegments = 20
+    /// fix10 latency: 10 s window (was 20). Receiver should sit
+    /// ~2-3 s behind live edge (EXT-X-START -2, cushion 3); 10
+    /// leaves ~7 s stall margin before eviction, while a 20 s
+    /// window let a lagging receiver drift far behind and stay
+    /// there (9 s delay observed on Balanced).
+    private let maxSegments = 10
     private var lastSegmentClosedAt: Date?
 
     /// Host-clock seconds of the first video frame; nil until streaming.
@@ -319,10 +321,11 @@ final class TSMuxer {
             "#EXT-X-TARGETDURATION:\(max(1, Int(ceil(maxDuration))))",
             "#EXT-X-MEDIA-SEQUENCE:\(segments.first?.sequence ?? nextSequence)",
             "#EXT-X-INDEPENDENT-SEGMENTS",
-            // Start ~3 s behind the live edge: production is real-time,
-            // so starting at the edge leaves zero cushion and any jitter
-            // becomes a stall the stream can never catch up from.
-            "#EXT-X-START:TIME-OFFSET=-3.0,PRECISE=NO",
+            // fix10 latency: start ~2 s behind live edge (was 3).
+            // 1 s segments + 3-segment load cushion: -2 keeps one
+            // full segment of jitter margin ahead of the playhead
+            // without parking the receiver deeper than needed.
+            "#EXT-X-START:TIME-OFFSET=-2.0,PRECISE=NO",
         ]
         for segment in segments {
             if segment.discontinuity {

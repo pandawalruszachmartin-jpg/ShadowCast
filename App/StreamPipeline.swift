@@ -53,12 +53,23 @@ final class StreamPipeline {
     /// fix8: layered orientation signals (attachment not delivered
     /// on iOS 27.2.1). Tracker owned by CaptureManager.
     var orientationTracker: OrientationTracker?
-    /// Manual escape hatch: .auto trusts signals, .portrait /
-    /// .landscape force it (landscape = rotate CCW, fix9).
+    /// Manual escape hatch: .auto trusts signals; the rest force a
+    /// posture. fix10 splits forced landscape by direction, using
+    /// the fix9 auto mapping (proven correct on-device):
+    /// landscapeLeft = phone turned left / top edge left -> rotate
+    /// CCW (this was fix9's single forced "Landscape"; Zach: turning
+    /// left looked good), landscapeRight = top edge right -> CW.
     enum OrientationOverride: String, CaseIterable, Identifiable {
-        case auto, portrait, landscape
+        case auto, portrait, landscapeLeft, landscapeRight
         var id: String { rawValue }
-        var displayName: String { rawValue.capitalized }
+        var displayName: String {
+            switch self {
+            case .auto: return "Auto"
+            case .portrait: return "Portrait"
+            case .landscapeLeft: return "Land L"
+            case .landscapeRight: return "Land R"
+            }
+        }
     }
     private var orientationOverride: OrientationOverride = .auto
 
@@ -171,7 +182,6 @@ final class StreamPipeline {
         // smaller gaps just play through as a brief freeze.
         let jumped = latestVideoPTSSeconds.map { pts - $0 > 10.0 } ?? false
         latestVideoPTSSeconds = pts
-        let rotationChanged = interpreted.rotation != lastRotation
         lastOrientationRawValue = orientationRawValue
         lastOrientationLabel = interpreted.label
         lastOrientationSource = interpreted.source
@@ -191,14 +201,14 @@ final class StreamPipeline {
         if !throttled { lastForwardedPTSSeconds = pts }
         lock.unlock()
 
-        if jumped || rotationChanged {
-            // Rotation also changes encoded dimensions, which fires
-            // the encoder's onFormatChange -> markDiscontinuity; the
-            // muxer coalesces duplicate requests (fix5), so marking
-            // here too is safe and covers the 180° case where
-            // dimensions don't change.
+        if jumped {
             muxer.markDiscontinuity()
         }
+        // fix10: rotationChanged deliberately does NOT mark a
+        // discontinuity anymore. Fixed canvas = same resolution,
+        // same SPS; a discontinuity only makes the receiver
+        // rebuffer (a lag contributor in fix9). Content just
+        // changes inside the canvas.
         guard !throttled else { return }
 
         // Rotate to upright if needed; fall back to the raw buffer
@@ -320,9 +330,12 @@ final class StreamPipeline {
         switch override {
         case .portrait:
             return result(.none, "portrait", "manual")
-        case .landscape:
+        case .landscapeLeft:
             return result(bufferLandscape ? .none : .counterClockwise90,
-                          "landscape", "manual")
+                          "landscape-right", "manual")
+        case .landscapeRight:
+            return result(bufferLandscape ? .none : .clockwise90,
+                          "landscape-left", "manual")
         case .auto:
             break
         }
@@ -433,8 +446,11 @@ final class StreamPipeline {
             return
         }
         let ptsSeconds = anchorPTS + elapsed
-        // Monotonic + cadence guard (~10 fps repeats).
-        guard ptsSeconds > lastRepeatPTSSeconds + 0.08,
+        // Monotonic + cadence guard. fix10: ~5 fps repeats instead
+        // of ~10 — the screen is static by definition here, and
+        // each repeat is a full software encode of a canvas frame.
+        // 5 fps still cuts 1 s segments on forced keyframes.
+        guard ptsSeconds > lastRepeatPTSSeconds + 0.18,
               let latest = latestVideoPTSSeconds, ptsSeconds > latest else {
             lock.unlock()
             return
@@ -568,7 +584,7 @@ extension StreamPipeline {
     ///
     /// Cost: full-frame transpose, ~3 MP on iPhone 14. Only runs on
     /// frames that pass the 30 fps pre-throttle and only while
-    /// sideways. Tiled 32×32 for cache locality.
+    /// sideways. fix10: parallel across cores (concurrentPerform).
     func rotate(_ source: CVPixelBuffer, rotation: FrameRotation) -> CVPixelBuffer? {
         let srcWidth = CVPixelBufferGetWidth(source)
         let srcHeight = CVPixelBufferGetHeight(source)
@@ -691,38 +707,39 @@ extension StreamPipeline {
         let dstStride = dstRowBytes / MemoryLayout<T>.size
         let src = srcBase.assumingMemoryBound(to: T.self)
         let dst = dstBase.assumingMemoryBound(to: T.self)
-        let tile = 32
-        var tileY = 0
-        while tileY < srcHeight {
-            var tileX = 0
-            while tileX < srcWidth {
-                let yEnd = min(tileY + tile, srcHeight)
-                let xEnd = min(tileX + tile, srcWidth)
-                for y in tileY..<yEnd {
-                    let srcRow = y * srcStride
-                    for x in tileX..<xEnd {
-                        let dstX: Int
-                        let dstY: Int
-                        switch rotation {
-                        case .clockwise90:
-                            dstX = srcHeight - 1 - y
-                            dstY = x
-                        case .counterClockwise90:
-                            dstX = y
-                            dstY = srcWidth - 1 - x
-                        case .rotate180:
-                            dstX = srcWidth - 1 - x
-                            dstY = srcHeight - 1 - y
-                        case .none:
-                            dstX = x
-                            dstY = y
-                        }
-                        dst[dstY * dstStride + dstX] = src[srcRow + x]
+        // fix10: parallelize across cores. The transpose is ~3 MP
+        // of pure memory traffic at 30 fps on High — a real lag
+        // contributor single-threaded. Chunks split source rows;
+        // destination writes are disjoint per chunk for every
+        // rotation (distinct dst columns for 90°, distinct dst
+        // rows for 180°), so no synchronization is needed.
+        // Background-safe: plain CPU work, no GPU.
+        let chunkCount = max(1, min(8, srcHeight / 64))
+        DispatchQueue.concurrentPerform(iterations: chunkCount) { chunk in
+            let yStart = srcHeight * chunk / chunkCount
+            let yEnd = srcHeight * (chunk + 1) / chunkCount
+            for y in yStart..<yEnd {
+                let srcRow = y * srcStride
+                for x in 0..<srcWidth {
+                    let dstX: Int
+                    let dstY: Int
+                    switch rotation {
+                    case .clockwise90:
+                        dstX = srcHeight - 1 - y
+                        dstY = x
+                    case .counterClockwise90:
+                        dstX = y
+                        dstY = srcWidth - 1 - x
+                    case .rotate180:
+                        dstX = srcWidth - 1 - x
+                        dstY = srcHeight - 1 - y
+                    case .none:
+                        dstX = x
+                        dstY = y
                     }
+                    dst[dstY * dstStride + dstX] = src[srcRow + x]
                 }
-                tileX += tile
             }
-            tileY += tile
         }
     }
 }

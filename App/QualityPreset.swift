@@ -2,10 +2,10 @@ import Foundation
 
 /// Encoding quality presets.
 ///
-/// The size is a *bounding box*: the captured frame is fit inside it with
-/// aspect preserved (a portrait phone screen pillarboxes on a 16:9 TV).
-/// Fitting/downscaling happens in the encoder stage (M2); capture itself
-/// runs at native resolution in M1 so we can see real frame stats.
+/// The size is a fixed landscape *canvas* (fix10): every frame is
+/// letterbox/pillarbox-fit inside it by the encoder stage, so the
+/// stream resolution never changes when the phone rotates. Capture
+/// itself runs at native resolution.
 enum QualityPreset: String, CaseIterable, Identifiable {
     case low
     case balanced
@@ -52,15 +52,17 @@ enum QualityPreset: String, CaseIterable, Identifiable {
 
     var framesPerSecond: Int { 30 }
 
-    /// fix7: orientation-aware bounding box. The preset size above is
-    /// the landscape box; portrait content gets the transposed box
-    /// (Balanced: 720×1280 portrait, 1280×720 landscape) instead of
-    /// being squeezed into a ~332×720 pillarbox.
-    func boundingBox(isLandscape: Bool) -> (width: Int, height: Int) {
-        isLandscape ? (maxWidth, maxHeight) : (maxHeight, maxWidth)
-    }
+    /// fix10: fixed landscape TV canvas. The encoded stream is
+    /// ALWAYS this size; portrait content is pillarboxed inside it
+    /// and landscape content letterboxed (VideoToolbox pixel-transfer
+    /// letterbox scaling). The Default Media Receiver locks display
+    /// aspect at load and never re-reads it (fix9's Cast reload did
+    /// not fix the portrait window on-device), so the stream
+    /// resolution must simply never change on rotation.
+    var canvasWidth: Int { maxWidth }
+    var canvasHeight: Int { maxHeight }
 
     var summary: String {
-        "\(maxWidth)×\(maxHeight) · \(videoBitrate / 1_000_000) Mbps · \(framesPerSecond) fps"
+        "\(maxWidth)×\(maxHeight) canvas · \(videoBitrate / 1_000_000) Mbps · \(framesPerSecond) fps"
     }
 }

@@ -16,20 +16,25 @@ import VideoToolbox
 ///   in flight, tears the session down; the next frame recreates it
 ///   with a forced keyframe. Healing is throttled to ~1/sec.
 ///
-/// - VTCompressionSession, H.264 High profile, real-time mode, no
+/// - VTCompressionSession, H.264 Main profile + CAVLC (fix10 speed),
+///   real-time mode, no
 ///   B-frames (AllowFrameReordering = false) so PTS == DTS and latency
 ///   stays low.
-/// - Output size = source frame fit into the preset bounding box with
-///   aspect preserved and even dimensions. VideoToolbox scales the
-///   input pixel buffer to the session size.
+/// - fix10: output size = fixed landscape canvas per preset
+///   (960×540 / 1280×720 / 1920×1080) in BOTH orientations.
+///   VideoToolbox pixel-transfer letterbox scaling fits the upright
+///   source frame inside the canvas with black bars (portrait
+///   pillarboxed, landscape letterboxed). Stream resolution never
+///   changes on rotation, so the Cast receiver's load-time aspect
+///   lock (which fix9's reload could not break) is a non-issue.
 /// - Keyframe forced at least every 1 s (by PTS) so the TS muxer can
 ///   cut 1 s HLS segments on keyframes; MaxKeyFrameInterval backs it up.
 /// - Input throttled to the preset frame rate (30 fps): excess frames
 ///   are dropped, never queued. If the encoder falls behind (too many
 ///   frames in flight), frames drop instead of piling up latency.
-/// - Rotation / size change: the session is recreated at the new fitted
-///   size, the next frame is a forced keyframe, and onFormatChange
-///   fires so the muxer can flag a playlist discontinuity.
+/// - Rotation: content change only — same session, no discontinuity,
+///   no Cast reload. Session recreates only on preset (canvas)
+///   change or self-healing; onFormatChange fires for preset change.
 /// - Output is Annex B: AUD + (SPS/PPS on keyframes) + NAL units with
 ///   start codes, converted from VideoToolbox's AVCC length-prefixed
 ///   format.
@@ -178,7 +183,7 @@ final class VideoEncoder {
         // where EncodeFrame "succeeds" but output never arrives).
         // Reset and fall through so this frame encodes on a fresh
         // session instead of being dropped by the backlog guard.
-        if framesInFlight > 6,
+        if framesInFlight > 4,
            Date().timeIntervalSince(lastCallbackTime) > 2.0 {
             healSessionLocked(reason: "callback stall")
         }
@@ -194,21 +199,20 @@ final class VideoEncoder {
         }
         // Encoder backlog guard: real-time mode should keep up, but if
         // callbacks stall, dropping beats accumulating latency.
-        if framesInFlight > 6 {
+        // fix10: 4 in flight (~130 ms at 30 fps) instead of 6 —
+        // software encode on High can fall behind, and a deep VT
+        // queue is pure added latency; dropping beats lagging.
+        if framesInFlight > 4 {
             droppedCount += 1
             lock.unlock()
             return
         }
 
-        // fix7: bounding box follows the (already-upright) frame's
-        // aspect: portrait frames fit 720×1280 (Balanced), landscape
-        // 1280×720. A rotation therefore changes the fitted size,
-        // recreates the session below, and fires onFormatChange so
-        // the muxer flags a discontinuity.
-        let box = currentPreset.boundingBox(isLandscape: sourceWidth > sourceHeight)
-        let fitted = Self.fitSize(sourceWidth: sourceWidth, sourceHeight: sourceHeight,
-                                  maxWidth: box.width,
-                                  maxHeight: box.height)
+        // fix10: fixed canvas regardless of source aspect. Rotation
+        // changes only the letterbox fit inside the canvas, never
+        // the session size.
+        let fitted = (width: currentPreset.canvasWidth,
+                      height: currentPreset.canvasHeight)
         var formatChanged = false
         if session == nil, Date() < recreateNotBefore {
             // fix6 heal cooldown: drop rather than recreate >1/sec.
@@ -278,19 +282,6 @@ final class VideoEncoder {
             }
             lock.unlock()
         }
-    }
-
-    /// Fit source into bounding box, aspect preserved, even dimensions,
-    /// never upscale beyond source.
-    static func fitSize(sourceWidth: Int, sourceHeight: Int,
-                        maxWidth: Int, maxHeight: Int) -> (width: Int, height: Int) {
-        let scale = min(Double(maxWidth) / Double(sourceWidth),
-                        Double(maxHeight) / Double(sourceHeight), 1.0)
-        var width = Int((Double(sourceWidth) * scale).rounded())
-        var height = Int((Double(sourceHeight) * scale).rounded())
-        width = max(2, width - (width % 2))
-        height = max(2, height - (height % 2))
-        return (width, height)
     }
 
     // MARK: - Session management (lock held)
@@ -374,12 +365,44 @@ final class VideoEncoder {
             }
         }
         setProperty(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
-        setProperty(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
+        // fix10 latency: Main profile + CAVLC entropy +
+        // prioritize-speed. Software H.264 at canvas size may run
+        // below realtime (Balanced delay grew to 9 s); CABAC/High
+        // are the expensive paths. Constants verified 2026-12-21
+        // (Apple VT docs / ffmpeg videotoolboxenc):
+        // kVTProfileLevel_H264_Main_AutoLevel,
+        // kVTCompressionPropertyKey_H264EntropyMode +
+        // kVTH264EntropyMode_CAVLC (Main+CAVLC is a compatible
+        // pairing; CAVLC with High is undefined per VT docs),
+        // kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality.
+        // Chromecast decodes Main profile fine.
+        setProperty(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel)
+        setProperty(kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC)
+        setProperty(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue)
         setProperty(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: preset.videoBitrate))
         setProperty(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: preset.framesPerSecond))
         setProperty(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: preset.framesPerSecond))
         setProperty(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 1.0))
         setProperty(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
+        // fix10: letterbox-fit source frames into the fixed canvas
+        // (black bars, aspect preserved) instead of stretching.
+        // Constants verified against Apple VideoToolbox docs
+        // 2026-12-21: kVTCompressionPropertyKey_PixelTransferProperties
+        // configures the VTPixelTransferSession VT uses to move
+        // source frames into encoder buffers;
+        // kVTPixelTransferPropertyKey_ScalingMode accepts
+        // kVTScalingMode_Letterbox. VT already scales every frame
+        // into the session size on this path (background-safe since
+        // fix6); this only changes the scaling mode. If a future
+        // encoder ignores it, the symptom is a stretched picture —
+        // then CPU compositing is the fallback.
+        let pixelTransfer: CFDictionary = [
+            kVTPixelTransferPropertyKey_ScalingMode as String:
+                kVTScalingMode_Letterbox as String,
+            kVTPixelTransferPropertyKey_RealTime as String: true,
+        ] as CFDictionary
+        setProperty(kVTCompressionPropertyKey_PixelTransferProperties,
+                    pixelTransfer)
         // Cap bursts at ~1.5x average bitrate over 1 s windows so a
         // keyframe spike doesn't swamp the Wi-Fi link.
         let burstBytes = NSNumber(value: preset.videoBitrate * 3 / 16)
