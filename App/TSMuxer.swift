@@ -79,6 +79,10 @@ final class TSMuxer {
     private var pendingAudioRaw: [(ptsSeconds: Double, data: Data)] = []
     private var lastVideoPTS90: Int64 = 0
     private var continuity: [UInt16: UInt8] = [:]
+    /// fix5 diagnostics: how many segments carried EXT-X-DISCONTINUITY,
+    /// and the most recent segment's declared duration (EXTINF).
+    private var discontinuitySegmentCount = 0
+    private var lastSegmentDuration: Double = 0
 
     init(segmentDuration: Double = 1.0) {
         self.segmentDuration = segmentDuration
@@ -161,9 +165,22 @@ final class TSMuxer {
     func markDiscontinuity() {
         lock.lock()
         defer { lock.unlock() }
+        // fix5: coalesce. Repeated discontinuity requests (fix4's
+        // re-anchor could fire again on the next real frame) each
+        // closed a segment and tagged the next — receivers rebuffer
+        // on every EXT-X-DISCONTINUITY, which looks like the picture
+        // updating in multi-second jumps. If one is already pending
+        // or the open segment is already tagged, this is a no-op.
+        if pendingDiscontinuity || currentSegmentDiscontinuity {
+            return
+        }
         if let start = currentSegmentStart90, currentFrames.contains(where: { $0.isVideo }) {
-            let duration = max(0.1, Double(lastVideoPTS90 - start) / 90_000.0 + 1.0 / 30.0)
-            closeSegmentLocked(duration: duration)
+            let duration = Double(lastVideoPTS90 - start) / 90_000.0 + 1.0 / 30.0
+            if duration >= 0.3 {
+                closeSegmentLocked(duration: duration)
+            }
+            // Tiny segment: don't close it just to tag the next one;
+            // the pending flag below tags the following segment.
         } else {
             currentFrames.removeAll()
             currentSegmentStart90 = nil
@@ -186,6 +203,8 @@ final class TSMuxer {
         lastVideoPTS90 = 0
         lastSegmentClosedAt = nil
         continuity.removeAll()
+        discontinuitySegmentCount = 0
+        lastSegmentDuration = 0
         lock.unlock()
     }
 
@@ -262,6 +281,10 @@ final class TSMuxer {
         segments.append(Segment(sequence: nextSequence, data: data,
                                 duration: max(0.1, duration),
                                 discontinuity: currentSegmentDiscontinuity))
+        if currentSegmentDiscontinuity {
+            discontinuitySegmentCount += 1
+        }
+        lastSegmentDuration = max(0.1, duration)
         nextSequence += 1
         totalProduced += 1
         if segments.count > maxSegments {
@@ -345,6 +368,19 @@ final class TSMuxer {
         lock.lock()
         defer { lock.unlock() }
         return segments.first?.sequence ?? nextSequence
+    }
+
+    /// fix5 diagnostics.
+    var discontinuityCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return discontinuitySegmentCount
+    }
+
+    var lastEXTINF: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastSegmentDuration
     }
 
     // MARK: - Pure TS packet builders (mirrored by off-device tests)

@@ -36,6 +36,13 @@ final class BackgroundKeepAlive {
     private var player: AVAudioPlayer?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var observers: [NSObjectProtocol] = []
+    /// fix5: session configured once; re-activating on every
+    /// notification churned the audio route and likely made SCK audio
+    /// arrive in bursts (v0.2.2 regression: picture updating in ~6 s
+    /// jumps). configureSessionAndPlay is now idempotent while playing.
+    private var sessionConfigured = false
+    private var restartCount = 0
+    private var lastEnsureAttempt = Date.distantPast
 
     // MARK: - Lifecycle (main thread)
 
@@ -66,6 +73,7 @@ final class BackgroundKeepAlive {
         observers = []
         player?.stop()
         player = nil
+        sessionConfigured = false
         endBackgroundTask()
         // Release the session so other apps get their audio behavior
         // back exactly as it was.
@@ -77,9 +85,23 @@ final class BackgroundKeepAlive {
     // MARK: - Audio session + silent loop
 
     private func configureSessionAndPlay() {
+        // fix5: if the silent loop is already playing, do NOT touch the
+        // audio session again. Repeated setCategory/setActive calls
+        // (fix4 did this on every fg/bg/interruption notification)
+        // renegotiate the audio route and can disturb ScreenCaptureKit
+        // audio delivery.
+        if sessionConfigured, player?.isPlaying == true {
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            if !sessionConfigured {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                // Match SCK capture rate so the hardware doesn't switch
+                // sample rates under the capture stream.
+                try? session.setPreferredSampleRate(48_000)
+                sessionConfigured = true
+            }
             try session.setActive(true)
         } catch {
             NSLog("ShadowCast: audio session activation failed: %@",
@@ -93,15 +115,42 @@ final class BackgroundKeepAlive {
             player?.prepareToPlay()
         }
         if player?.isPlaying != true {
-            player?.play()
+            if player?.play() == true {
+                lock.lock()
+                restartCount += 1
+                lock.unlock()
+            }
         }
     }
 
-    /// 1 second of 44.1 kHz 16-bit mono silence as a WAV file, built in
-    /// code so no audio asset needs to ship in the bundle.
+    /// Called from CaptureManager's stats tick (main actor). If the
+    /// system paused our silent player while mirroring, restart it —
+    /// throttled so a persistent failure can't spin the audio session.
+    func ensurePlaying() {
+        guard isActive, player?.isPlaying != true else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastEnsureAttempt) >= 2.0 else { return }
+        lastEnsureAttempt = now
+        NSLog("ShadowCast: keepalive player not playing, restarting")
+        configureSessionAndPlay()
+    }
+
+    var isPlayerPlaying: Bool {
+        player?.isPlaying == true
+    }
+
+    var playerRestartCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return restartCount
+    }
+
+    /// 1 second of 48 kHz 16-bit stereo silence as a WAV file, built in
+    /// code so no audio asset needs to ship in the bundle. fix5: was
+    /// 44.1 kHz mono, which fought the 48 kHz SCK capture rate.
     private static func silentWAVData() -> Data {
-        let sampleRate: UInt32 = 44_100
-        let channels: UInt16 = 1
+        let sampleRate: UInt32 = 48_000
+        let channels: UInt16 = 2
         let bitsPerSample: UInt16 = 16
         let frameCount: UInt32 = sampleRate // 1 second
         let byteRate = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
@@ -236,6 +285,8 @@ final class BackgroundKeepAlive {
 
     /// JSON fragment (no braces) for StreamServer's /status.
     func statusJSONFragment() -> String {
-        "\"keepAliveActive\":\(isActive),\"appState\":\"\(appStateLabel)\""
+        "\"keepAliveActive\":\(isActive),\"keepAlivePlaying\":\(isPlayerPlaying),"
+            + "\"keepAliveRestarts\":\(playerRestartCount),"
+            + "\"appState\":\"\(appStateLabel)\""
     }
 }

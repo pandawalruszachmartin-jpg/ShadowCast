@@ -74,13 +74,29 @@ struct ContentView: View {
             statRow("Encoded size", encodedSizeText)
             statRow("Encoded audio", "\(capture.stats.encodedAudioFrames) frames")
             statRow("HLS segments", "\(capture.stats.segmentsProduced) made · \(capture.stats.segmentsBuffered) buffered")
+            statRow("Segment rate", String(format: "%.2f /s", capture.stats.segmentRatePerSecond))
             statRow("Last segment", lastSegmentText)
+            statRow("Last EXTINF", String(format: "%.2f s", capture.stats.lastSegmentDuration))
+            statRow("Discontinuities", "\(capture.stats.discontinuityCount)")
             statRow("Playlist seq", "\(capture.stats.mediaSequence)")
             statRow("Repeat frames", "\(capture.stats.repeatFrames)")
+            statRow("Audio buffers/s", String(format: "%.1f", capture.stats.audioBuffersPerSecond))
             statRow("Stream server", capture.streamServer.isRunning ? "Running" : "Stopped")
             statRow("Cast", capture.castManager.state.label)
+            statRow("Cast loads", "\(capture.stats.castLoadCount)")
+            if let castError = capture.stats.lastCastError {
+                HStack(alignment: .top) {
+                    Text("Cast load error").foregroundColor(.gray)
+                    Spacer()
+                    Text(castError)
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.red)
+                        .multilineTextAlignment(.trailing)
+                }
+                .font(.subheadline)
+            }
             statRow("App state", capture.stats.appState)
-            statRow("Keepalive", capture.stats.keepAliveActive ? "Active (silent audio)" : "Off")
+            statRow("Keepalive", keepAliveText)
             if let streamError = capture.stats.lastStreamError {
                 HStack(alignment: .top) {
                     Text("Stream error").foregroundColor(.gray)
@@ -105,6 +121,13 @@ struct ContentView: View {
         case .failed: return .red
         case .idle: return .gray
         }
+    }
+
+    private var keepAliveText: String {
+        if !capture.stats.keepAliveActive { return "Off" }
+        return capture.stats.keepAlivePlaying
+            ? "Active · playing"
+            : "Active · NOT playing"
     }
 
     private var lastSegmentText: String {

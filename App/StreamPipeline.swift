@@ -92,7 +92,11 @@ final class StreamPipeline {
         if pts.isFinite {
             lock.lock()
             if firstVideoPTSSeconds == nil { firstVideoPTSSeconds = pts }
-            let jumped = latestVideoPTSSeconds.map { pts - $0 > 3.0 } ?? false
+            // fix5: 3 s was too eager — ordinary stalls tripped it and
+            // each discontinuity makes the receiver rebuffer. Only a
+            // true suspension-scale gap (>10 s) earns a discontinuity;
+            // smaller gaps just play through as a brief freeze.
+            let jumped = latestVideoPTSSeconds.map { pts - $0 > 10.0 } ?? false
             latestVideoPTSSeconds = pts
             if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
                 // Retain the latest frame for frame-repeat. SCK may
@@ -150,7 +154,7 @@ final class StreamPipeline {
             lock.unlock()
             return
         }
-        if elapsed > 3.0 {
+        if elapsed > 10.0 {
             // We were suspended (or the stream stalled) for seconds.
             // Emitting a repeat frame at anchorPTS + elapsed would
             // create a multi-second PTS jump: a segment with a huge
@@ -208,6 +212,9 @@ final class StreamPipeline {
         /// Healthy: always < ~1.5. Growing = segment production stalled.
         var lastSegmentAgeSeconds: Double = -1
         var mediaSequence = 0
+        // fix5 diagnostics
+        var discontinuityCount = 0
+        var lastSegmentDuration: Double = 0
     }
 
     var stats: Stats {
@@ -224,7 +231,9 @@ final class StreamPipeline {
                      encodedHeight: video.height,
                      repeatFrames: repeats,
                      lastSegmentAgeSeconds: muxer.lastSegmentAgeSeconds,
-                     mediaSequence: muxer.mediaSequence)
+                     mediaSequence: muxer.mediaSequence,
+                     discontinuityCount: muxer.discontinuityCount,
+                     lastSegmentDuration: muxer.lastEXTINF)
     }
 
     /// JSON fragment (no braces) for StreamServer's /status.
@@ -238,6 +247,8 @@ final class StreamPipeline {
             + "\"encodedVideoFrames\":\(s.encodedVideoFrames),"
             + "\"droppedVideoFrames\":\(s.droppedVideoFrames),"
             + "\"repeatFrames\":\(s.repeatFrames),"
+            + "\"discontinuityCount\":\(s.discontinuityCount),"
+            + "\"lastSegmentDuration\":\((s.lastSegmentDuration * 100).rounded() / 100),"
             + "\"encodedAudioFrames\":\(s.encodedAudioFrames)"
     }
 }

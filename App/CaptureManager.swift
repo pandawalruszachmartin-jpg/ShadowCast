@@ -58,6 +58,14 @@ final class CaptureManager: NSObject, ObservableObject {
         var appState: String = "foreground"
         var keepAliveActive: Bool = false
         var lastStreamError: String?
+        // fix5 diagnostics
+        var segmentRatePerSecond: Double = 0
+        var audioBuffersPerSecond: Double = 0
+        var discontinuityCount: Int = 0
+        var lastSegmentDuration: Double = 0
+        var castLoadCount: Int = 0
+        var lastCastError: String?
+        var keepAlivePlaying: Bool = false
     }
 
     @Published private(set) var state: State = .idle
@@ -79,6 +87,12 @@ final class CaptureManager: NSObject, ObservableObject {
     /// session's stream; reset on stop, on session end, and if the
     /// load request fails (so the stats timer retries).
     private var castLoadSent = false
+    /// fix5: earliest time a failed Cast load may be retried. Without
+    /// backoff, onLoadFailed + the 0.5 s stats tick = reload loop,
+    /// and every reload restarts receiver playback (picture jumps).
+    private var castRetryAfter = Date.distantPast
+    private var lastRateSegments = 0
+    private var lastRateAudioBuffers = 0
 
     /// Thread-safe counters written from ScreenCaptureKit's sample queues.
     private let counter = SampleCounter()
@@ -113,6 +127,7 @@ final class CaptureManager: NSObject, ObservableObject {
         castManager.onLoadFailed = { [weak self] in
             Task { @MainActor in
                 self?.castLoadSent = false
+                self?.castRetryAfter = Date().addingTimeInterval(10)
             }
         }
     }
@@ -126,8 +141,14 @@ final class CaptureManager: NSObject, ObservableObject {
         counter.reset()
         stats = Stats()
         castLoadSent = false
+        castRetryAfter = .distantPast
+        lastRateSegments = 0
+        lastRateAudioBuffers = 0
         diagnostics.clear()
-        keepAlive.start()
+        // fix5: keepalive starts when capture actually starts (see
+        // startStream), NOT before the picker — activating the audio
+        // session during picker/SCK setup is a suspect in the v0.2.2
+        // foreground regression.
         pipeline.start(preset: preset)
         streamServer.start()
         presentPicker()
@@ -270,6 +291,9 @@ final class CaptureManager: NSObject, ObservableObject {
             do {
                 try await newStream.startCapture()
                 state = .capturing
+                // Capture is live; now the silent-audio keepalive can
+                // start without disturbing picker/SCK setup (fix5).
+                keepAlive.start()
                 // Cast load happens from the stats timer once segments
                 // are flowing and a session is connected (either order).
             } catch {
@@ -324,6 +348,13 @@ final class CaptureManager: NSObject, ObservableObject {
         if elapsed >= 0.9 {
             stats.framesPerSecond = Double(snap.videoFrames - lastFPSCount) / elapsed
             lastFPSCount = snap.videoFrames
+            // fix5 rates: healthy segment rate ~1.0/s; audio buffers
+            // steady (SCK cadence) rather than bursty/zero.
+            let produced = pipeline.stats.segmentsProduced
+            stats.segmentRatePerSecond = Double(produced - lastRateSegments) / elapsed
+            lastRateSegments = produced
+            stats.audioBuffersPerSecond = Double(snap.audioBuffers - lastRateAudioBuffers) / elapsed
+            lastRateAudioBuffers = snap.audioBuffers
             lastFPSTime = now
         }
         stats.videoFrames = snap.videoFrames
@@ -344,8 +375,20 @@ final class CaptureManager: NSObject, ObservableObject {
         stats.mediaSequence = pipelineStats.mediaSequence
         stats.appState = keepAlive.appStateLabel
         stats.keepAliveActive = keepAlive.isActive
+        stats.keepAlivePlaying = keepAlive.isPlayerPlaying
         stats.lastStreamError = diagnostics.lastStreamError
+        stats.discontinuityCount = pipelineStats.discontinuityCount
+        stats.lastSegmentDuration = pipelineStats.lastSegmentDuration
+        stats.castLoadCount = castManager.loadCount
+        stats.lastCastError = castManager.lastLoadError
+        diagnostics.recordCast(loadCount: castManager.loadCount,
+                               lastError: castManager.lastLoadError,
+                               segmentRate: stats.segmentRatePerSecond,
+                               audioBuffersPerSecond: stats.audioBuffersPerSecond)
 
+        if state == .capturing {
+            keepAlive.ensurePlaying()
+        }
         pipeline.tickSilenceFill()
         maybeLoadCast()
     }
@@ -362,6 +405,7 @@ final class CaptureManager: NSObject, ObservableObject {
             return
         }
         guard !castLoadSent,
+              Date() >= castRetryAfter,
               pipeline.muxer.segmentCount >= 5,
               let url = streamServer.streamURL else { return }
         if castManager.load(streamURL: url) {
@@ -465,6 +509,21 @@ final class StreamDiagnostics {
     private let lock = NSLock()
     private var errorText: String?
     private var stoppedCount = 0
+    // fix5: mirrored from main actor for /status
+    private var castLoadCount = 0
+    private var castErrorText: String?
+    private var segmentRate: Double = 0
+    private var audioBuffersPerSecond: Double = 0
+
+    func recordCast(loadCount: Int, lastError: String?,
+                    segmentRate: Double, audioBuffersPerSecond: Double) {
+        lock.lock()
+        castLoadCount = loadCount
+        castErrorText = lastError
+        self.segmentRate = segmentRate
+        self.audioBuffersPerSecond = audioBuffersPerSecond
+        lock.unlock()
+    }
 
     func recordStreamError(_ error: Error) {
         lock.lock()
@@ -478,6 +537,10 @@ final class StreamDiagnostics {
         lock.lock()
         errorText = nil
         stoppedCount = 0
+        castLoadCount = 0
+        castErrorText = nil
+        segmentRate = 0
+        audioBuffersPerSecond = 0
         lock.unlock()
     }
 
@@ -491,11 +554,20 @@ final class StreamDiagnostics {
         lock.lock()
         let text = errorText
         let count = stoppedCount
+        let loads = castLoadCount
+        let castError = castErrorText
+        let rate = segmentRate
+        let audioRate = audioBuffersPerSecond
         lock.unlock()
-        let escaped = (text ?? "")
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "\"streamStoppedCount\":\(count),\"lastStreamError\":\"\(escaped)\""
+        func esc(_ value: String?) -> String {
+            (value ?? "")
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+        }
+        return "\"streamStoppedCount\":\(count),\"lastStreamError\":\"\(esc(text))\","
+            + "\"castLoadCount\":\(loads),\"lastCastError\":\"\(esc(castError))\","
+            + "\"segmentRatePerSecond\":\((rate * 100).rounded() / 100),"
+            + "\"audioBuffersPerSecond\":\((audioRate * 10).rounded() / 10)"
     }
 }
 

@@ -45,6 +45,10 @@ final class CastManager: NSObject, ObservableObject {
     }
 
     @Published private(set) var state: State = .disconnected
+    /// fix5 diagnostics: a climbing load count means a reload loop
+    /// (each reload restarts receiver playback = picture jumps).
+    @Published private(set) var loadCount = 0
+    @Published private(set) var lastLoadError: String?
 
     /// Fired when a media load request fails, so CaptureManager can
     /// retry on its next timer tick instead of assuming success.
@@ -114,6 +118,7 @@ final class CastManager: NSObject, ObservableObject {
         let request = remoteMediaClient.loadMedia(mediaInfo, with: loadOptions)
         request.delegate = self
         loadRequest = request
+        loadCount += 1
         NSLog("ShadowCast: Cast load requested: %@", streamURL.absoluteString)
         return true
     }
@@ -202,8 +207,10 @@ extension CastManager: GCKRequestDelegate {
     }
 
     nonisolated func request(_ request: GCKRequest, didFailWithError error: GCKError) {
+        let message = "\(error.localizedDescription) [code \(error.code.rawValue)]"
         Task { @MainActor in
-            NSLog("ShadowCast: Cast load failed: %@", error.localizedDescription)
+            NSLog("ShadowCast: Cast load failed: %@", message)
+            lastLoadError = message
             onLoadFailed?()
         }
     }
