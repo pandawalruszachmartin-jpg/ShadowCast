@@ -31,8 +31,8 @@ settings:
     SWIFT_VERSION: "5.0"
     IPHONEOS_DEPLOYMENT_TARGET: "27.0"
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only
-    MARKETING_VERSION: "0.2.4"
-    CURRENT_PROJECT_VERSION: "6"
+    MARKETING_VERSION: "0.2.5"
+    CURRENT_PROJECT_VERSION: "7"
     # Signing is handled outside CI for now (TestFlight or sideloading).
     # The CI compile check passes CODE_SIGNING_ALLOWED=NO explicitly.
     CODE_SIGN_STYLE: Automatic
@@ -53,8 +53,8 @@ targets:
       # no Bonjour services -> Cast discovery finds nothing).
       properties:
         CFBundleDisplayName: ShadowCast
-        CFBundleShortVersionString: "0.2.4"
-        CFBundleVersion: "6"
+        CFBundleShortVersionString: "0.2.5"
+        CFBundleVersion: "7"
         NSScreenCaptureUsageDescription: ShadowCast captures your screen so it can mirror it to your Chromecast on your local Wi-Fi network.
         NSMicrophoneUsageDescription: ShadowCast only uses the microphone if you turn it on in the system screen-sharing picker, so your voice can be mirrored to the TV with your screen.
         NSLocalNetworkUsageDescription: ShadowCast uses your local network to find your Chromecast and stream your screen to it.

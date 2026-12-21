@@ -1,4 +1,5 @@
 import CoreMedia
+import CoreVideo
 import Foundation
 
 /// The encode/mux pipeline (M2): ScreenCaptureKit sample buffers in,
@@ -39,6 +40,22 @@ final class StreamPipeline {
     private var lastRealFrameWallTime: Date?
     private var lastRepeatPTSSeconds: Double = 0
     private var repeatFrameCount = 0
+    // fix7 orientation state (lock-protected). Raw value is the
+    // SCStreamFrameInfo.videoOrientation attachment (-1 = absent);
+    // rotation is what we apply to make the frame upright.
+    private var lastOrientationRawValue = -1
+    private var lastOrientationLabel = "unknown"
+    private var lastRotation: FrameRotation = .none
+    /// Pipeline-side 30 fps pre-throttle so rotation (CPU transpose of
+    /// a ~3 MP frame) only runs on frames the encoder will accept,
+    /// not on all 60 fps capture delivers.
+    private var lastForwardedPTSSeconds: Double?
+    private var presetFramesPerSecond = 30
+    // Rotated-frame buffer pool (video queue only; round-robin so the
+    // encoder's async reads never race a rewrite).
+    private var rotationPool: [CVPixelBuffer] = []
+    private var rotationPoolIndex = 0
+    private var rotationPoolKey = ""
     private var repeatTimer: DispatchSourceTimer?
     private let repeatQueue = DispatchQueue(label: "shadowcast.repeat", qos: .userInitiated)
 
@@ -65,6 +82,11 @@ final class StreamPipeline {
         lastRealFrameWallTime = nil
         lastRepeatPTSSeconds = 0
         repeatFrameCount = 0
+        lastOrientationRawValue = -1
+        lastOrientationLabel = "unknown"
+        lastRotation = .none
+        lastForwardedPTSSeconds = nil
+        presetFramesPerSecond = preset.framesPerSecond
         lock.unlock()
         muxer.reset()
         videoEncoder.configure(preset: preset)
@@ -87,29 +109,120 @@ final class StreamPipeline {
 
     // MARK: - Sample input (capture queues)
 
-    func handleVideo(_ sampleBuffer: CMSampleBuffer) {
+    /// fix7: `orientationRawValue` is the SCStreamFrameInfo
+    /// .videoOrientation attachment (new in iOS 27), extracted by
+    /// SampleHandler; -1 when absent. SCK delivers portrait-dimension
+    /// buffers whose content is rotated when the phone is sideways
+    /// (observed: TV picture rotated inside a portrait frame), so we
+    /// rotate to upright on CPU before encoding. No GPU/Metal —
+    /// background-safe, like the software encoder (fix6).
+    func handleVideo(_ sampleBuffer: CMSampleBuffer, orientationRawValue: Int = -1) {
         let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-        if pts.isFinite {
-            lock.lock()
-            if firstVideoPTSSeconds == nil { firstVideoPTSSeconds = pts }
-            // fix5: 3 s was too eager — ordinary stalls tripped it and
-            // each discontinuity makes the receiver rebuffer. Only a
-            // true suspension-scale gap (>10 s) earns a discontinuity;
-            // smaller gaps just play through as a brief freeze.
-            let jumped = latestVideoPTSSeconds.map { pts - $0 > 10.0 } ?? false
-            latestVideoPTSSeconds = pts
-            if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
-                // Retain the latest frame for frame-repeat. SCK may
-                // reuse its buffers, but holding a reference keeps this
-                // one alive and unmodified.
-                lastPixelBuffer = pixelBuffer
-                lastRealFramePTSSeconds = pts
-                lastRealFrameWallTime = Date()
-            }
-            lock.unlock()
-            if jumped { muxer.markDiscontinuity() }
+        guard pts.isFinite,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            videoEncoder.encode(sampleBuffer: sampleBuffer)
+            return
         }
-        videoEncoder.encode(sampleBuffer: sampleBuffer)
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let interpreted = Self.interpretOrientation(rawValue: orientationRawValue,
+                                                   width: width, height: height)
+
+        lock.lock()
+        if firstVideoPTSSeconds == nil { firstVideoPTSSeconds = pts }
+        // fix5: 3 s was too eager — ordinary stalls tripped it and
+        // each discontinuity makes the receiver rebuffer. Only a
+        // true suspension-scale gap (>10 s) earns a discontinuity;
+        // smaller gaps just play through as a brief freeze.
+        let jumped = latestVideoPTSSeconds.map { pts - $0 > 10.0 } ?? false
+        latestVideoPTSSeconds = pts
+        let rotationChanged = interpreted.rotation != lastRotation
+        lastOrientationRawValue = orientationRawValue
+        lastOrientationLabel = interpreted.label
+        lastRotation = interpreted.rotation
+        // Anchor frame-repeat on every real frame (even throttled
+        // ones) so repeat never fires while capture is flowing.
+        lastRealFramePTSSeconds = pts
+        lastRealFrameWallTime = Date()
+        // Pre-throttle to preset fps: rotation is a full-frame CPU
+        // transpose; don't pay it for frames the encoder would drop.
+        let throttled = lastForwardedPTSSeconds.map {
+            pts - $0 < 1.0 / Double(presetFramesPerSecond) - 0.002
+        } ?? false
+        if !throttled { lastForwardedPTSSeconds = pts }
+        lock.unlock()
+
+        if jumped || rotationChanged {
+            // Rotation also changes encoded dimensions, which fires
+            // the encoder's onFormatChange -> markDiscontinuity; the
+            // muxer coalesces duplicate requests (fix5), so marking
+            // here too is safe and covers the 180° case where
+            // dimensions don't change.
+            muxer.markDiscontinuity()
+        }
+        guard !throttled else { return }
+
+        // Rotate to upright if needed; fall back to the raw buffer
+        // if rotation fails (unknown pixel format etc.) — a sideways
+        // picture beats no picture.
+        var upright = pixelBuffer
+        if interpreted.rotation != .none,
+           let rotated = rotate(pixelBuffer, rotation: interpreted.rotation) {
+            upright = rotated
+        }
+
+        lock.lock()
+        // Retain the latest *upright* frame for frame-repeat, so a
+        // static landscape screen repeats landscape, not sideways.
+        lastPixelBuffer = upright
+        lock.unlock()
+
+        videoEncoder.encode(pixelBuffer: upright,
+                            pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    }
+
+    /// Rotation to apply to make a frame upright.
+    enum FrameRotation: Equatable {
+        case none, clockwise90, counterClockwise90, rotate180
+    }
+
+    /// Map the videoOrientation attachment to a rotation.
+    ///
+    /// ASSUMPTION (undocumented value type): AVCaptureVideoOrientation
+    /// raw values — 1 portrait, 2 portraitUpsideDown, 3 landscapeRight,
+    /// 4 landscapeLeft. The key is literally named "videoOrientation",
+    /// matching AVCapture's term. CGImagePropertyOrientation aliases
+    /// 6 (.right) / 8 (.left) are also accepted as landscape, since
+    /// ReplayKit's orientation attachment used that convention; both
+    /// conventions agree that 1 = upright. The raw value is surfaced
+    /// in stats so a wrong-direction result is one flip to fix.
+    ///
+    /// Direction: landscapeRight (home indicator on the right, UI top
+    /// toward the phone's top edge which points left in the portrait
+    /// buffer) means content is rotated 90° CCW in the buffer, so
+    /// rotate CW to upright. landscapeLeft is the mirror.
+    ///
+    /// Dimension guard: if the buffer already has landscape
+    /// dimensions, SCK has done the rotation for us — don't rotate
+    /// again. (180° always applies; dimensions can't reveal it.)
+    static func interpretOrientation(rawValue: Int, width: Int, height: Int)
+        -> (rotation: FrameRotation, label: String) {
+        switch rawValue {
+        case 1:
+            return (.none, "portrait")
+        case 2:
+            return (.rotate180, "upside-down")
+        case 3, 6:
+            return width >= height
+                ? (.none, "landscape-right (already landscape dims)")
+                : (.clockwise90, "landscape-right")
+        case 4, 8:
+            return width >= height
+                ? (.none, "landscape-left (already landscape dims)")
+                : (.counterClockwise90, "landscape-left")
+        default:
+            return (.none, "unknown")
+        }
     }
 
     func handleAudio(_ sampleBuffer: CMSampleBuffer) {
@@ -219,12 +332,17 @@ final class StreamPipeline {
         var encoderMode = "none"
         var encoderResets = 0
         var lastEncodeError: Int32 = 0
+        // fix7 orientation diagnostics
+        var orientationRawValue = -1
+        var orientationLabel = "unknown"
     }
 
     var stats: Stats {
         let video = videoEncoder.stats
         lock.lock()
         let repeats = repeatFrameCount
+        let orientationRaw = lastOrientationRawValue
+        let orientationLabel = lastOrientationLabel
         lock.unlock()
         return Stats(segmentsProduced: muxer.totalSegmentsProduced,
                      segmentsBuffered: muxer.segmentCount,
@@ -240,7 +358,9 @@ final class StreamPipeline {
                      lastSegmentDuration: muxer.lastEXTINF,
                      encoderMode: video.mode,
                      encoderResets: video.resets,
-                     lastEncodeError: video.lastError)
+                     lastEncodeError: video.lastError,
+                     orientationRawValue: orientationRaw,
+                     orientationLabel: orientationLabel)
     }
 
     /// JSON fragment (no braces) for StreamServer's /status.
@@ -258,6 +378,179 @@ final class StreamPipeline {
             + "\"lastSegmentDuration\":\((s.lastSegmentDuration * 100).rounded() / 100),"
             + "\"encodedAudioFrames\":\(s.encodedAudioFrames),"
             + "\"encoderMode\":\"\(s.encoderMode)\",\"encoderResets\":\(s.encoderResets),"
-            + "\"lastEncodeError\":\(s.lastEncodeError)"
+            + "\"lastEncodeError\":\(s.lastEncodeError),"
+            + "\"orientationRawValue\":\(s.orientationRawValue),"
+            + "\"orientation\":\"\(s.orientationLabel)\""
+    }
+}
+
+// MARK: - CPU frame rotation (fix7)
+
+extension StreamPipeline {
+
+    /// Rotate a pixel buffer to upright with a manual CPU transpose.
+    /// Background-safe (no GPU/Metal/vImage GPU paths). Supports
+    /// 32-bit packed formats (BGRA/ARGB/RGBA/ABGR — SCK's default)
+    /// and biplanar 420 YCbCr; anything else returns nil and the
+    /// caller encodes the unrotated buffer.
+    ///
+    /// Cost: full-frame transpose, ~3 MP on iPhone 14. Only runs on
+    /// frames that pass the 30 fps pre-throttle and only while
+    /// sideways. Tiled 32×32 for cache locality.
+    func rotate(_ source: CVPixelBuffer, rotation: FrameRotation) -> CVPixelBuffer? {
+        let srcWidth = CVPixelBufferGetWidth(source)
+        let srcHeight = CVPixelBufferGetHeight(source)
+        let format = CVPixelBufferGetPixelFormatType(source)
+        let swap = rotation != .rotate180
+        let dstWidth = swap ? srcHeight : srcWidth
+        let dstHeight = swap ? srcWidth : srcHeight
+
+        guard let dest = pooledBuffer(width: dstWidth, height: dstHeight,
+                                      format: format) else { return nil }
+
+        CVPixelBufferLockBaseAddress(source, .readOnly)
+        CVPixelBufferLockBaseAddress(dest, [])
+        defer {
+            CVPixelBufferUnlockBaseAddress(dest, [])
+            CVPixelBufferUnlockBaseAddress(source, .readOnly)
+        }
+
+        if CVPixelBufferIsPlanar(source) {
+            let planeCount = CVPixelBufferGetPlaneCount(source)
+            guard planeCount == CVPixelBufferGetPlaneCount(dest) else { return nil }
+            for plane in 0..<planeCount {
+                guard let srcBase = CVPixelBufferGetBaseAddressOfPlane(source, plane),
+                      let dstBase = CVPixelBufferGetBaseAddressOfPlane(dest, plane)
+                else { return nil }
+                let pw = CVPixelBufferGetWidthOfPlane(source, plane)
+                let ph = CVPixelBufferGetHeightOfPlane(source, plane)
+                // Biplanar 420: plane 0 = Y (1 B/px), plane 1 = CbCr (2 B/px).
+                let bytesPerPixel = plane == 0 ? 1 : 2
+                Self.transpose(srcBase: srcBase,
+                               srcRowBytes: CVPixelBufferGetBytesPerRowOfPlane(source, plane),
+                               srcWidth: pw, srcHeight: ph,
+                               dstBase: dstBase,
+                               dstRowBytes: CVPixelBufferGetBytesPerRowOfPlane(dest, plane),
+                               bytesPerPixel: bytesPerPixel,
+                               rotation: rotation)
+            }
+            return dest
+        }
+
+        // Packed formats: only 32-bit supported.
+        switch format {
+        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB,
+             kCVPixelFormatType_32RGBA, kCVPixelFormatType_32ABGR:
+            break
+        default:
+            NSLog("ShadowCast: rotation unsupported for pixel format %d", format)
+            return nil
+        }
+        guard let srcBase = CVPixelBufferGetBaseAddress(source),
+              let dstBase = CVPixelBufferGetBaseAddress(dest) else { return nil }
+        Self.transpose(srcBase: srcBase,
+                       srcRowBytes: CVPixelBufferGetBytesPerRow(source),
+                       srcWidth: srcWidth, srcHeight: srcHeight,
+                       dstBase: dstBase,
+                       dstRowBytes: CVPixelBufferGetBytesPerRow(dest),
+                       bytesPerPixel: 4,
+                       rotation: rotation)
+        return dest
+    }
+
+    /// Round-robin pool of destination buffers (4 deep: the encoder
+    /// may still be reading recent frames asynchronously, and
+    /// frame-repeat retains the latest upright frame — neither may
+    /// be overwritten under it). Video-queue only.
+    private func pooledBuffer(width: Int, height: Int,
+                              format: OSType) -> CVPixelBuffer? {
+        let key = "\(width)x\(height)-\(format)"
+        if key != rotationPoolKey {
+            rotationPool = []
+            rotationPoolIndex = 0
+            rotationPoolKey = key
+        }
+        if rotationPool.count < 4 {
+            var buffer: CVPixelBuffer?
+            let status = CVPixelBufferCreate(nil, width, height, format, nil, &buffer)
+            guard status == kCVReturnSuccess, let buffer else {
+                NSLog("ShadowCast: rotation buffer create failed: %d", status)
+                return nil
+            }
+            rotationPool.append(buffer)
+            return buffer
+        }
+        let buffer = rotationPool[rotationPoolIndex]
+        rotationPoolIndex = (rotationPoolIndex + 1) % rotationPool.count
+        return buffer
+    }
+
+    /// Transpose one plane. Destination dims are srcHeight×srcWidth
+    /// for 90° rotations, srcWidth×srcHeight for 180°.
+    private static func transpose(srcBase: UnsafeMutableRawPointer, srcRowBytes: Int,
+                                  srcWidth: Int, srcHeight: Int,
+                                  dstBase: UnsafeMutableRawPointer, dstRowBytes: Int,
+                                  bytesPerPixel: Int, rotation: FrameRotation) {
+        switch bytesPerPixel {
+        case 4:
+            transposeTyped(UInt32.self, srcBase: srcBase, srcRowBytes: srcRowBytes,
+                           srcWidth: srcWidth, srcHeight: srcHeight,
+                           dstBase: dstBase, dstRowBytes: dstRowBytes,
+                           rotation: rotation)
+        case 2:
+            transposeTyped(UInt16.self, srcBase: srcBase, srcRowBytes: srcRowBytes,
+                           srcWidth: srcWidth, srcHeight: srcHeight,
+                           dstBase: dstBase, dstRowBytes: dstRowBytes,
+                           rotation: rotation)
+        default:
+            transposeTyped(UInt8.self, srcBase: srcBase, srcRowBytes: srcRowBytes,
+                           srcWidth: srcWidth, srcHeight: srcHeight,
+                           dstBase: dstBase, dstRowBytes: dstRowBytes,
+                           rotation: rotation)
+        }
+    }
+
+    private static func transposeTyped<T>(_ type: T.Type,
+                                          srcBase: UnsafeMutableRawPointer, srcRowBytes: Int,
+                                          srcWidth: Int, srcHeight: Int,
+                                          dstBase: UnsafeMutableRawPointer, dstRowBytes: Int,
+                                          rotation: FrameRotation) {
+        let srcStride = srcRowBytes / MemoryLayout<T>.size
+        let dstStride = dstRowBytes / MemoryLayout<T>.size
+        let src = srcBase.assumingMemoryBound(to: T.self)
+        let dst = dstBase.assumingMemoryBound(to: T.self)
+        let tile = 32
+        var tileY = 0
+        while tileY < srcHeight {
+            var tileX = 0
+            while tileX < srcWidth {
+                let yEnd = min(tileY + tile, srcHeight)
+                let xEnd = min(tileX + tile, srcWidth)
+                for y in tileY..<yEnd {
+                    let srcRow = y * srcStride
+                    for x in tileX..<xEnd {
+                        let dstX: Int
+                        let dstY: Int
+                        switch rotation {
+                        case .clockwise90:
+                            dstX = srcHeight - 1 - y
+                            dstY = x
+                        case .counterClockwise90:
+                            dstX = y
+                            dstY = srcWidth - 1 - x
+                        case .rotate180:
+                            dstX = srcWidth - 1 - x
+                            dstY = srcHeight - 1 - y
+                        case .none:
+                            dstX = x
+                            dstY = y
+                        }
+                        dst[dstY * dstStride + dstX] = src[srcRow + x]
+                    }
+                }
+                tileX += tile
+            }
+            tileY += tile
+        }
     }
 }

@@ -52,6 +52,14 @@ enum QualityPreset: String, CaseIterable, Identifiable {
 
     var framesPerSecond: Int { 30 }
 
+    /// fix7: orientation-aware bounding box. The preset size above is
+    /// the landscape box; portrait content gets the transposed box
+    /// (Balanced: 720×1280 portrait, 1280×720 landscape) instead of
+    /// being squeezed into a ~332×720 pillarbox.
+    func boundingBox(isLandscape: Bool) -> (width: Int, height: Int) {
+        isLandscape ? (maxWidth, maxHeight) : (maxHeight, maxWidth)
+    }
+
     var summary: String {
         "\(maxWidth)×\(maxHeight) · \(videoBitrate / 1_000_000) Mbps · \(framesPerSecond) fps"
     }

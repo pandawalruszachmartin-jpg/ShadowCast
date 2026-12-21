@@ -68,6 +68,7 @@ struct ContentView: View {
             statRow("Video frames", "\(capture.stats.videoFrames)")
             statRow("Frame rate", String(format: "%.1f fps", capture.stats.framesPerSecond))
             statRow("Frame size", frameSizeText)
+            statRow("Orientation", orientationText)
             statRow("Audio buffers", "\(capture.stats.audioBuffers)")
             statRow("Mic buffers", "\(capture.stats.microphoneBuffers)")
             statRow("Encoded video", "\(capture.stats.encodedVideoFrames) frames")
@@ -130,6 +131,10 @@ struct ContentView: View {
             text += " · err \(capture.stats.lastEncodeError)"
         }
         return text
+    }
+
+    private var orientationText: String {
+        "\(capture.stats.orientationLabel) · raw \(capture.stats.orientationRawValue)"
     }
 
     private var keepAliveText: String {

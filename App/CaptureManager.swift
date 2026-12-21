@@ -70,6 +70,9 @@ final class CaptureManager: NSObject, ObservableObject {
         var encoderMode: String = "none"
         var encoderResets: Int = 0
         var lastEncodeError: Int32 = 0
+        // fix7 orientation diagnostics
+        var orientationRawValue: Int = -1
+        var orientationLabel: String = "unknown"
     }
 
     @Published private(set) var state: State = .idle
@@ -253,7 +256,7 @@ final class CaptureManager: NSObject, ObservableObject {
 
         let handler = SampleHandler(counter: counter)
         let pipeline = self.pipeline
-        handler.onVideoSample = { pipeline.handleVideo($0) }
+        handler.onVideoSample = { pipeline.handleVideo($0, orientationRawValue: $1) }
         handler.onAudioSample = { pipeline.handleAudio($0) }
         handler.onStreamStopped = { [weak self] error in
             Task { @MainActor in
@@ -386,6 +389,8 @@ final class CaptureManager: NSObject, ObservableObject {
         stats.encoderMode = pipelineStats.encoderMode
         stats.encoderResets = pipelineStats.encoderResets
         stats.lastEncodeError = pipelineStats.lastEncodeError
+        stats.orientationRawValue = pipelineStats.orientationRawValue
+        stats.orientationLabel = pipelineStats.orientationLabel
         stats.castLoadCount = castManager.loadCount
         stats.lastCastError = castManager.lastLoadError
         diagnostics.recordCast(loadCount: castManager.loadCount,
@@ -586,8 +591,9 @@ final class StreamDiagnostics {
 final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
     private let counter: SampleCounter
 
-    /// Called on the video sample queue for each screen frame.
-    var onVideoSample: ((CMSampleBuffer) -> Void)?
+    /// Called on the video sample queue for each screen frame, with
+    /// the SCStreamFrameInfo.videoOrientation raw value (-1 absent).
+    var onVideoSample: ((CMSampleBuffer, Int) -> Void)?
     /// Called on the audio sample queue for each app-audio buffer.
     var onAudioSample: ((CMSampleBuffer) -> Void)?
     /// Called when SCStream stops on its own (error, user stop via
@@ -612,7 +618,7 @@ final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
                 height = CVPixelBufferGetHeight(pixelBuffer)
             }
             counter.recordVideo(width: width, height: height)
-            onVideoSample?(sampleBuffer)
+            onVideoSample?(sampleBuffer, Self.orientationRawValue(from: sampleBuffer))
         case .audio:
             counter.recordAudio()
             onAudioSample?(sampleBuffer)
@@ -621,6 +627,21 @@ final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate {
         @unknown default:
             break
         }
+    }
+
+    /// fix7: read the videoOrientation frame-info attachment (new in
+    /// iOS 27). Value type is undocumented; handle NSNumber/Int/
+    /// String defensively. -1 when the attachment is absent.
+    private static func orientationRawValue(from sampleBuffer: CMSampleBuffer) -> Int {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
+                sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let value = attachments.first?[.videoOrientation] else {
+            return -1
+        }
+        if let number = value as? NSNumber { return number.intValue }
+        if let int = value as? Int { return int }
+        if let string = value as? String, let int = Int(string) { return int }
+        return -1
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {

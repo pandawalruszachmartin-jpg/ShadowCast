@@ -200,9 +200,15 @@ final class VideoEncoder {
             return
         }
 
+        // fix7: bounding box follows the (already-upright) frame's
+        // aspect: portrait frames fit 720×1280 (Balanced), landscape
+        // 1280×720. A rotation therefore changes the fitted size,
+        // recreates the session below, and fires onFormatChange so
+        // the muxer flags a discontinuity.
+        let box = currentPreset.boundingBox(isLandscape: sourceWidth > sourceHeight)
         let fitted = Self.fitSize(sourceWidth: sourceWidth, sourceHeight: sourceHeight,
-                                  maxWidth: currentPreset.maxWidth,
-                                  maxHeight: currentPreset.maxHeight)
+                                  maxWidth: box.width,
+                                  maxHeight: box.height)
         var formatChanged = false
         if session == nil, Date() < recreateNotBefore {
             // fix6 heal cooldown: drop rather than recreate >1/sec.
