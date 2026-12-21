@@ -158,7 +158,7 @@ final class CastManager: NSObject, ObservableObject {
         guard case .playing = state,
               let session = GCKCastContext.sharedInstance().sessionManager.currentCastSession,
               let client = session.remoteMediaClient,
-              client.playingLiveStream,
+              client.isPlayingLiveStream,
               let range = client.mediaStatus?.liveSeekableRange else {
             receiverLagSeconds = -1
             consecutiveDeepLagTicks = 0
