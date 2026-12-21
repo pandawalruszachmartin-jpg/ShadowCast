@@ -245,7 +245,7 @@ final class CaptureManager: NSObject, ObservableObject {
 
 #if canImport(ScreenCaptureKit)
 extension CaptureManager: SCContentSharingPickerObserver {
-    func contentSharingPicker(_ picker: SCContentSharingPicker,
+    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker,
                               didUpdateWith filter: SCContentFilter,
                               for stream: SCStream?) {
         Task { @MainActor in
@@ -255,7 +255,7 @@ extension CaptureManager: SCContentSharingPickerObserver {
         }
     }
 
-    func contentSharingPicker(_ picker: SCContentSharingPicker,
+    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker,
                               didCancelFor stream: SCStream?) {
         Task { @MainActor in
             // Only treat cancel as "back to idle" if we never started.
@@ -263,6 +263,13 @@ extension CaptureManager: SCContentSharingPickerObserver {
                 state = .idle
                 streamServer.stop()
             }
+        }
+    }
+
+    nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
+        Task { @MainActor in
+            state = .failed("Picker failed to start: \(error.localizedDescription)")
+            streamServer.stop()
         }
     }
 }

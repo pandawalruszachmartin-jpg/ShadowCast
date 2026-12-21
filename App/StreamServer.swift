@@ -30,8 +30,10 @@ final class StreamServer: ObservableObject {
 
     /// Segment/playlist provider, wired to the TSMuxer in M2.
     /// Called on the server's network queue; must be thread-safe.
-    var playlistProvider: (() -> String)?
-    var segmentProvider: ((Int) -> Data?)?
+    /// Set once before start(); nonisolated(unsafe) because the network
+    /// queue reads them outside the main actor.
+    nonisolated(unsafe) var playlistProvider: (() -> String)?
+    nonisolated(unsafe) var segmentProvider: ((Int) -> Data?)?
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "shadowcast.http", qos: .userInitiated)
