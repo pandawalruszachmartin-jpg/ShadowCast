@@ -83,7 +83,7 @@ final class CaptureManager: NSObject, ObservableObject {
         var contentRectLabel: String = "—"
         var appliedRotation: String = "none"
         // fix11 latency diagnostics
-        var segmentPublishLagSeconds: Double = -1
+        var segmentPublishLagSeconds: Double = -999 // fix13 sentinel; real lag can be negative
         var receiverLagSeconds: Double = -1
         var castDriftSeekCount: Int = 0
     }

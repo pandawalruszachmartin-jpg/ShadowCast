@@ -509,8 +509,9 @@ final class StreamPipeline {
         var contentRectLabel = "—"
         // fix9: rotation actually applied to frames
         var appliedRotation = "none"
-        // fix11: segment publish lag; -1 if none yet
-        var segmentPublishLagSeconds: Double = -1
+        // fix11: segment publish lag; -999 if none yet (fix13:
+        // a real lag can be slightly negative)
+        var segmentPublishLagSeconds: Double = -999
     }
 
     var stats: Stats {

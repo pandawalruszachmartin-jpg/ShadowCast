@@ -168,8 +168,11 @@ struct ContentView: View {
     }
 
     private var publishLagText: String {
+        // fix13: a healthy lag can be slightly negative (segment
+        // closed a hair before its wall-mapped content end), so
+        // "no data yet" is the -999 sentinel, not any negative.
         let lag = capture.stats.segmentPublishLagSeconds
-        return lag < 0 ? "—" : String(format: "%.2f s", lag)
+        return lag <= -999 ? "—" : String(format: "%.2f s", lag)
     }
 
     private var receiverLagText: String {

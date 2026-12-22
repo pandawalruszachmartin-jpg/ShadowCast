@@ -96,7 +96,10 @@ final class TSMuxer {
     /// fix11: seconds between a segment's PTS end (wall-mapped)
     /// and when it actually closed/published. ~0 = production is
     /// realtime; growing = encoder/muxer below realtime.
-    private var lastPublishLagSeconds: Double = -1
+    // fix13: -999 = no segment closed yet. A real lag can be
+    // slightly negative, so -1 collided with valid readings and
+    // the UI showed a dash forever.
+    private var lastPublishLagSeconds: Double = -999
     private var currentFrames: [Frame] = []
     private var currentSegmentStart90: Int64?
     private var currentSegmentDiscontinuity = false
@@ -224,7 +227,7 @@ final class TSMuxer {
         totalProduced = 0
         originSeconds = nil
         originWallDate = nil
-        lastPublishLagSeconds = -1
+        lastPublishLagSeconds = -999
         currentFrames.removeAll()
         currentSegmentStart90 = nil
         currentSegmentDiscontinuity = false
@@ -437,7 +440,8 @@ final class TSMuxer {
         return lastSegmentDuration
     }
 
-    /// fix11: segment publish lag in seconds; -1 if none yet.
+    /// fix11: segment publish lag in seconds; -999 if none yet
+    /// (fix13 — a real lag can be slightly negative).
     /// Healthy ~0-0.3. >1 = production behind realtime.
     var publishLagSeconds: Double {
         lock.lock()
