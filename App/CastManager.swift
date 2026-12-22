@@ -52,6 +52,12 @@ final class CastManager: NSObject, ObservableObject {
     /// fix11 drift diagnostics: receiver seconds behind live edge
     /// (liveSeekableRange end - stream position); -1 = unknown.
     @Published private(set) var receiverLagSeconds: Double = -1
+    /// fix14: true delay from our own stream clock (now minus
+    /// wall time of the frame at the receiver's position).
+    /// Dec 22 measurement: clock delay 13 s while the receiver's
+    /// self-reported lag read 2.6-4.5 s and 3 drift seeks based
+    /// on its bogus live edge changed nothing. -999 = unknown.
+    @Published private(set) var trueDelaySeconds: Double = -999
     @Published private(set) var driftSeekCount = 0
     private var lastDriftSeekAt = Date.distantPast
     private var lastLoadAt = Date.distantPast
@@ -156,7 +162,7 @@ final class CastManager: NSObject, ObservableObject {
     /// playingLiveStream; GCKMediaStatus.liveSeekableRange
     /// (startTime/endTime); GCKMediaSeekOptions interval/relative/
     /// resumeState; seek(with:).
-    func tickDriftCorrection() {
+    func tickDriftCorrection(originWallDate: Date?) {
         guard case .playing = state,
               let session = GCKCastContext.sharedInstance().sessionManager.currentCastSession,
               let client = session.remoteMediaClient,
@@ -176,17 +182,34 @@ final class CastManager: NSObject, ObservableObject {
             return
         }
         receiverLagSeconds = max(0, lag)
+        // fix14: true delay from our stream clock. Position is
+        // stream-timeline seconds incl. the muxer's 1.4 s start
+        // offset; content wall = origin + (position - 1.4).
+        var trueDelay = -999.0
+        if let originWallDate {
+            let contentWall = originWallDate.addingTimeInterval(position - 1.4)
+            trueDelay = Date().timeIntervalSince(contentWall)
+        }
+        trueDelaySeconds = trueDelay
         // Let initial buffering settle after load.
         guard Date().timeIntervalSince(lastLoadAt) > 10 else { return }
-        if lag > 5.5 {
+        // Drift on true delay when we have it; the receiver's
+        // self-reported lag under-reads by ~8 s (Dec 22), so
+        // fall back to it only without a stream clock.
+        let effectiveLag = (trueDelay > -100 && trueDelay < 120) ? trueDelay : lag
+        if effectiveLag > 5.5 {
             consecutiveDeepLagTicks += 1
         } else {
             consecutiveDeepLagTicks = 0
         }
         guard consecutiveDeepLagTicks >= 6,
               Date().timeIntervalSince(lastDriftSeekAt) > 30 else { return }
-        let target = edge - 4.0
-        guard target > range.startTime + 0.5, target > position + 1.0 else { return }
+        // Seek forward by the excess over a 3.5 s target delay,
+        // in position-timeline seconds. Deliberately NOT clamped
+        // to the receiver's reported seekable edge: that edge is
+        // the bogus number that made fix11-13 seeks no-ops.
+        let target = position + (effectiveLag - 3.5)
+        guard target > position + 1.0 else { return }
         let options = GCKMediaSeekOptions()
         options.interval = target
         options.relative = false
@@ -195,7 +218,7 @@ final class CastManager: NSObject, ObservableObject {
         driftSeekCount += 1
         lastDriftSeekAt = Date()
         consecutiveDeepLagTicks = 0
-        NSLog("ShadowCast: drift seek lag %.1fs -> target %.1f (edge %.1f)", lag, target, edge)
+        NSLog("ShadowCast: drift seek trueDelay %.1fs reportedLag %.1fs pos %.1f -> target %.1f (edge %.1f)", trueDelay, lag, position, target, edge)
     }
 
     /// Stop playback on the TV but keep the session connected, so

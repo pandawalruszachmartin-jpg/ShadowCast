@@ -176,10 +176,14 @@ struct ContentView: View {
     }
 
     private var receiverLagText: String {
+        // fix14: show true delay (our stream clock) first; the
+        // receiver's self-reported lag under-reads badly.
         let lag = capture.stats.receiverLagSeconds
+        let trueDelay = capture.stats.trueDelaySeconds
         let seeks = capture.stats.castDriftSeekCount
-        return lag < 0 ? "— · seeks \(seeks)"
-                       : String(format: "%.1f s · seeks %d", lag, seeks)
+        let trueText = trueDelay <= -999 ? "—" : String(format: "%.1f s", trueDelay)
+        let lagText = lag < 0 ? "—" : String(format: "%.1f s", lag)
+        return "true \(trueText) · reported \(lagText) · seeks \(seeks)"
     }
 
     private var lastSegmentText: String {

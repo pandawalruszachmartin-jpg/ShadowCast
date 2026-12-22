@@ -85,6 +85,7 @@ final class CaptureManager: NSObject, ObservableObject {
         // fix11 latency diagnostics
         var segmentPublishLagSeconds: Double = -999 // fix13 sentinel; real lag can be negative
         var receiverLagSeconds: Double = -1
+        var trueDelaySeconds: Double = -999 // fix14
         var castDriftSeekCount: Int = 0
     }
 
@@ -452,6 +453,7 @@ final class CaptureManager: NSObject, ObservableObject {
         stats.appliedRotation = pipelineStats.appliedRotation
         stats.segmentPublishLagSeconds = pipelineStats.segmentPublishLagSeconds
         stats.receiverLagSeconds = castManager.receiverLagSeconds
+        stats.trueDelaySeconds = castManager.trueDelaySeconds
         stats.castDriftSeekCount = castManager.driftSeekCount
         stats.castLoadCount = castManager.loadCount
         stats.lastCastError = castManager.lastLoadError
@@ -466,7 +468,7 @@ final class CaptureManager: NSObject, ObservableObject {
         pipeline.tickSilenceFill()
         maybeLoadCast()
         if state == .capturing, castLoadSent {
-            castManager.tickDriftCorrection()
+            castManager.tickDriftCorrection(originWallDate: pipeline.muxer.originWallDateSnapshot)
         }
     }
 

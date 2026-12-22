@@ -440,6 +440,17 @@ final class TSMuxer {
         return lastSegmentDuration
     }
 
+    /// fix14: wall-clock anchor of the stream timeline, for
+    /// computing true receiver delay in CastManager. Receiver
+    /// position is in stream-timeline seconds (PTS/90000, which
+    /// includes the 1.4 s start offset), so content wall time =
+    /// originWall + (position - 1.4).
+    var originWallDateSnapshot: Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return originWallDate
+    }
+
     /// fix11: segment publish lag in seconds; -999 if none yet
     /// (fix13 — a real lag can be slightly negative).
     /// Healthy ~0-0.3. >1 = production behind realtime.
