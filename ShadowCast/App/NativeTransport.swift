@@ -117,6 +117,21 @@ final class NativeTransport: ObservableObject {
         connection.send(content: packet, completion: .contentProcessed { _ in })
     }
 
+    /// M6.2: send one raw AAC-LC frame (48 kHz stereo).
+    nonisolated func sendAudio(data: Data, ptsUs: Int64) {
+        guard isConnected, let connection = videoConnection else { return }
+        var packet = Data()
+        packet.reserveCapacity(data.count + 14)
+        packet.append(2) // type 2 = audio
+        var pts = ptsUs.bigEndian
+        withUnsafeBytes(of: &pts) { packet.append(contentsOf: $0) }
+        packet.append(0)
+        var len = UInt32(data.count).bigEndian
+        withUnsafeBytes(of: &len) { packet.append(contentsOf: $0) }
+        packet.append(data)
+        connection.send(content: packet, completion: .contentProcessed { _ in })
+    }
+
     func stop() {
         isConnected = false
         videoConnection = nil

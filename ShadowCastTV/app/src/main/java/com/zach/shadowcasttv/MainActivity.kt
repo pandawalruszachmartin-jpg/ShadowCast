@@ -2,6 +2,9 @@ package com.zach.shadowcasttv
 
 import android.app.Activity
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.net.nsd.NsdManager
@@ -23,7 +26,7 @@ import kotlin.concurrent.thread
 /**
  * M6.1: native low-latency receiver. mDNS _shadowcast._tcp, TCP
  * packets [type:1][ptsUs:8][flags:1][length:4][payload].
- * type 0 = test, type 1 = H.264 Annex B access unit (flags bit0 =
+ * type 0 = test, type 2 = raw AAC-LC 48k stereo, type 1 = H.264 Annex B (flags bit0 =
  * keyframe, SPS/PPS in-band on keyframes). MediaCodec decode to
  * Surface, render immediately. No audio yet (M6.2).
  */
@@ -50,7 +53,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         root.addView(status, FrameLayout.LayoutParams(-2, -2))
         setContentView(root)
-        show("ShadowCast TV M6.1\nstarting…")
+        show("ShadowCast TV M6.2\nstarting…")
         startServer()
     }
 
@@ -85,7 +88,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 val port = server.localPort
                 registerService(port)
                 while (running) {
-                    show("ShadowCast TV M6.1\nwaiting for iPhone\nIP ${localIp()}  port $port")
+                    show("ShadowCast TV M6.2\nwaiting for iPhone\nIP ${localIp()}  port $port")
                     val socket = server.accept()
                     socket.tcpNoDelay = true
                     show("connected: ${socket.inetAddress.hostAddress}")
@@ -121,6 +124,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun handleClient(socket: java.net.Socket) {
         var codec: MediaCodec? = null
+        var audioCodec: MediaCodec? = null
+        var audioTrack: AudioTrack? = null
+        var audioFrames = 0L
         var frames = 0L
         var rendered = 0L
         var lastReport = System.currentTimeMillis()
@@ -135,6 +141,51 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 require(length in 0..4_000_000) { "bad length $length" }
                 val payload = ByteArray(length)
                 input.readFully(payload)
+                if (type == 2) {
+                    // M6.2 audio: AAC-LC 48 kHz stereo -> PCM -> AudioTrack.
+                    if (audioCodec == null) {
+                        val format = MediaFormat.createAudioFormat("audio/mp4a-latm", 48000, 2)
+                        // AudioSpecificConfig: AAC-LC, 48 kHz, stereo = 0x1190
+                        format.setByteBuffer("csd-0", ByteBuffer.wrap(byteArrayOf(0x11, 0x90.toByte())))
+                        audioCodec = MediaCodec.createDecoderByType("audio/mp4a-latm").apply {
+                            configure(format, null, null, 0); start()
+                        }
+                        val minBuf = AudioTrack.getMinBufferSize(48000,
+                            AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+                        audioTrack = AudioTrack.Builder()
+                            .setAudioAttributes(AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
+                            .setAudioFormat(AudioFormat.Builder()
+                                .setSampleRate(48000)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                            .setBufferSizeInBytes(maxOf(minBuf, 8192))
+                            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                            .build().apply { play() }
+                        show("audio decoder started")
+                    }
+                    val ac = audioCodec!!
+                    val inIdx = ac.dequeueInputBuffer(5_000)
+                    if (inIdx >= 0) {
+                        val buf = ac.getInputBuffer(inIdx)!!
+                        buf.clear(); buf.put(payload)
+                        ac.queueInputBuffer(inIdx, 0, payload.size, ptsUs, 0)
+                        audioFrames++
+                    }
+                    while (true) {
+                        val outIdx = ac.dequeueOutputBuffer(bufferInfo, 0)
+                        if (outIdx >= 0) {
+                            val out = ac.getOutputBuffer(outIdx)!!
+                            val chunk = ByteArray(bufferInfo.size)
+                            out.position(bufferInfo.offset)
+                            out.get(chunk)
+                            audioTrack?.write(chunk, 0, chunk.size)
+                            ac.releaseOutputBuffer(outIdx, false)
+                        } else break
+                    }
+                    continue
+                }
                 if (type != 1) continue
 
                 if (codec == null) {
@@ -179,13 +230,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 val now = System.currentTimeMillis()
                 if (now - lastReport > 1000) {
                     lastReport = now
-                    show("native video\nframes in $frames  rendered $rendered")
+                    show("native A/V\nvideo in $frames  rendered $rendered  audio $audioFrames")
                 }
             }
         } catch (e: Exception) {
             Log.i("ShadowCastTV", "client ended: ${e.message}")
         } finally {
             try { codec?.stop(); codec?.release() } catch (_: Exception) {}
+            try { audioCodec?.stop(); audioCodec?.release() } catch (_: Exception) {}
+            try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}
             try { socket.close() } catch (_: Exception) {}
         }
     }

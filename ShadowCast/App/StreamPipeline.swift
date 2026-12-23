@@ -106,6 +106,10 @@ final class StreamPipeline {
         }
         audioEncoder.onEncodedFrame = { [weak self] frame in
             self?.muxer.appendAudio(frame)
+            // M6.2 tee: native receiver audio.
+            NativeTransport.shared.sendAudio(
+                data: frame.data,
+                ptsUs: Int64(CMTimeGetSeconds(frame.presentationTime) * 1_000_000))
         }
     }
 
