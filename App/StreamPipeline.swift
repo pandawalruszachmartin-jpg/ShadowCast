@@ -94,6 +94,11 @@ final class StreamPipeline {
     init() {
         videoEncoder.onEncodedFrame = { [weak self] frame in
             self?.muxer.appendVideo(frame)
+            // M6.1 tee: native receiver gets the same Annex B units.
+            NativeTransport.shared.sendVideo(
+                data: frame.data,
+                ptsUs: Int64(CMTimeGetSeconds(frame.presentationTime) * 1_000_000),
+                isKeyframe: frame.isKeyframe)
         }
         videoEncoder.onFormatChange = { [weak self] in
             // Rotation: close the segment, flag discontinuity.

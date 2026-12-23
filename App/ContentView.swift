@@ -5,7 +5,7 @@ import SwiftUI
 /// dark — diagnostics first, pretty later.
 struct ContentView: View {
     @EnvironmentObject private var capture: CaptureManager
-    @StateObject private var native = NativeTransport()
+    @ObservedObject private var native = NativeTransport.shared
 
     var body: some View {
         ZStack {
@@ -266,7 +266,7 @@ struct ContentView: View {
                 Button {
                     native.startTest()
                 } label: {
-                    Label("Native TV Test", systemImage: "bolt.fill")
+                    Label("Native TV Connect", systemImage: "bolt.fill")
                         .padding(.vertical, 10).padding(.horizontal, 14)
                 }
                 .background(Color.white.opacity(0.12)).cornerRadius(12)

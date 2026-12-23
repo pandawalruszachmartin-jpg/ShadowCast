@@ -2,26 +2,35 @@ package com.zach.shadowcasttv
 
 import android.app.Activity
 import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaFormat
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.util.Log
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.TextView
 import java.io.DataInputStream
 import java.net.NetworkInterface
 import java.net.ServerSocket
+import java.nio.ByteBuffer
 import kotlin.concurrent.thread
 
 /**
- * M6.0 skeleton: advertise _shadowcast._tcp over mDNS, accept one TCP
- * connection, read length-prefixed packets and log/count them.
- * Packet format: [type:1][ptsUs:8][flags:1][length:4][payload]
- * No decode yet — M6.1 adds MediaCodec.
+ * M6.1: native low-latency receiver. mDNS _shadowcast._tcp, TCP
+ * packets [type:1][ptsUs:8][flags:1][length:4][payload].
+ * type 0 = test, type 1 = H.264 Annex B access unit (flags bit0 =
+ * keyframe, SPS/PPS in-band on keyframes). MediaCodec decode to
+ * Surface, render immediately. No audio yet (M6.2).
  */
-class MainActivity : Activity() {
+class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var status: TextView
+    private lateinit var surfaceView: SurfaceView
+    @Volatile private var surface: android.view.Surface? = null
     private var nsd: NsdManager? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     @Volatile private var running = true
@@ -29,16 +38,25 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val root = FrameLayout(this)
+        surfaceView = SurfaceView(this)
+        surfaceView.holder.addCallback(this)
+        root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
         status = TextView(this).apply {
-            textSize = 28f
+            textSize = 20f
             setTextColor(0xFFFFFFFF.toInt())
-            setBackgroundColor(0xFF000000.toInt())
-            setPadding(64, 64, 64, 64)
+            setBackgroundColor(0x66000000)
+            setPadding(32, 24, 32, 24)
         }
-        setContentView(status)
-        show("ShadowCast TV M6.0\nstarting…")
+        root.addView(status, FrameLayout.LayoutParams(-2, -2))
+        setContentView(root)
+        show("ShadowCast TV M6.1\nstarting…")
         startServer()
     }
+
+    override fun surfaceCreated(holder: SurfaceHolder) { surface = holder.surface }
+    override fun surfaceChanged(holder: SurfaceHolder, f: Int, w: Int, h: Int) { surface = holder.surface }
+    override fun surfaceDestroyed(holder: SurfaceHolder) { surface = null }
 
     private fun show(msg: String) {
         runOnUiThread { status.text = msg }
@@ -66,13 +84,12 @@ class MainActivity : Activity() {
                 val server = ServerSocket(0)
                 val port = server.localPort
                 registerService(port)
-                show("ShadowCast TV M6.0\nwaiting for iPhone\nIP ${localIp()}  port $port\nservice _shadowcast._tcp")
                 while (running) {
+                    show("ShadowCast TV M6.1\nwaiting for iPhone\nIP ${localIp()}  port $port")
                     val socket = server.accept()
                     socket.tcpNoDelay = true
-                    show("connected: ${socket.inetAddress.hostAddress}\nreading packets…")
+                    show("connected: ${socket.inetAddress.hostAddress}")
                     handleClient(socket)
-                    show("disconnected\nwaiting for iPhone\nIP ${localIp()}  port $port")
                 }
             } catch (e: Exception) {
                 show("server error: ${e.message}")
@@ -80,30 +97,95 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Split Annex B into NAL units (without start codes). */
+    private fun nalUnits(data: ByteArray): List<ByteArray> {
+        val starts = mutableListOf<Int>()
+        var i = 0
+        while (i + 3 < data.size) {
+            if (data[i].toInt() == 0 && data[i + 1].toInt() == 0 &&
+                (data[i + 2].toInt() == 1 ||
+                 (i + 4 < data.size && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1))) {
+                starts.add(i)
+                i += 3
+            } else i++
+        }
+        val out = mutableListOf<ByteArray>()
+        for (idx in starts.indices) {
+            var start = starts[idx] + 3
+            if (start < data.size && data[start - 1].toInt() == 0) start++ // 4-byte code
+            val end = if (idx + 1 < starts.size) starts[idx + 1] else data.size
+            if (end > start) out.add(data.copyOfRange(start, end))
+        }
+        return out
+    }
+
     private fun handleClient(socket: java.net.Socket) {
-        var packets = 0L
-        var bytes = 0L
+        var codec: MediaCodec? = null
+        var frames = 0L
+        var rendered = 0L
         var lastReport = System.currentTimeMillis()
+        val bufferInfo = MediaCodec.BufferInfo()
         try {
             val input = DataInputStream(socket.getInputStream())
             while (running) {
-                val type = input.readByte()
+                val type = input.readByte().toInt()
                 val ptsUs = input.readLong()
-                val flags = input.readByte()
+                val flags = input.readByte().toInt()
                 val length = input.readInt()
                 require(length in 0..4_000_000) { "bad length $length" }
                 val payload = ByteArray(length)
                 input.readFully(payload)
-                packets++; bytes += length
+                if (type != 1) continue
+
+                if (codec == null) {
+                    // Configure from SPS/PPS in first keyframe.
+                    if (flags and 1 == 0) continue
+                    val nals = nalUnits(payload)
+                    val sps = nals.firstOrNull { (it[0].toInt() and 0x1F) == 7 }
+                    val pps = nals.firstOrNull { (it[0].toInt() and 0x1F) == 8 }
+                    val surf = surface ?: continue
+                    val format = MediaFormat.createVideoFormat("video/avc", 1280, 720)
+                    if (sps != null) format.setByteBuffer("csd-0",
+                        ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + sps))
+                    if (pps != null) format.setByteBuffer("csd-1",
+                        ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + pps))
+                    try { format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1) } catch (_: Exception) {}
+                    codec = MediaCodec.createDecoderByType("video/avc").apply {
+                        configure(format, surf, null, 0)
+                        start()
+                    }
+                    show("decoder started")
+                }
+
+                val c = codec!!
+                // Feed input; drop frame if no buffer quickly (latency > completeness).
+                val inIdx = c.dequeueInputBuffer(5_000)
+                if (inIdx >= 0) {
+                    val buf = c.getInputBuffer(inIdx)!!
+                    buf.clear()
+                    buf.put(payload)
+                    val codecFlags = if (flags and 1 != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    c.queueInputBuffer(inIdx, 0, payload.size, ptsUs, codecFlags)
+                    frames++
+                }
+                // Drain output, render immediately.
+                while (true) {
+                    val outIdx = c.dequeueOutputBuffer(bufferInfo, 0)
+                    if (outIdx >= 0) {
+                        c.releaseOutputBuffer(outIdx, true)
+                        rendered++
+                    } else break
+                }
                 val now = System.currentTimeMillis()
                 if (now - lastReport > 1000) {
                     lastReport = now
-                    show("connected: ${socket.inetAddress.hostAddress}\npackets $packets  bytes $bytes\nlast type $type pts $ptsUs flags $flags len $length")
+                    show("native video\nframes in $frames  rendered $rendered")
                 }
             }
         } catch (e: Exception) {
             Log.i("ShadowCastTV", "client ended: ${e.message}")
         } finally {
+            try { codec?.stop(); codec?.release() } catch (_: Exception) {}
             try { socket.close() } catch (_: Exception) {}
         }
     }

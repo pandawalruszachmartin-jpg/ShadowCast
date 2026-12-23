@@ -5,6 +5,7 @@ import SwiftUI
 /// dark — diagnostics first, pretty later.
 struct ContentView: View {
     @EnvironmentObject private var capture: CaptureManager
+    @ObservedObject private var native = NativeTransport.shared
 
     var body: some View {
         ZStack {
@@ -17,6 +18,7 @@ struct ContentView: View {
                     presetPicker
                     orientationPicker
                     controls
+                    nativeTest
                     streamInfo
                     footnote
                 }
@@ -74,6 +76,7 @@ struct ContentView: View {
             statRow("Audio buffers", "\(capture.stats.audioBuffers)")
             statRow("Mic buffers", "\(capture.stats.microphoneBuffers)")
             statRow("Encoded video", "\(capture.stats.encodedVideoFrames) frames")
+            statRow("Encode rate", String(format: "%.1f fps", capture.stats.encodedFramesPerSecond))
             statRow("Encoded size", encodedSizeText)
             statRow("Encoder", encoderText)
             statRow("Encoded audio", "\(capture.stats.encodedAudioFrames) frames")
@@ -81,6 +84,7 @@ struct ContentView: View {
             statRow("Segment rate", String(format: "%.2f /s", capture.stats.segmentRatePerSecond))
             statRow("Last segment", lastSegmentText)
             statRow("Last EXTINF", String(format: "%.2f s", capture.stats.lastSegmentDuration))
+            statRow("Publish lag", publishLagText)
             statRow("Discontinuities", "\(capture.stats.discontinuityCount)")
             statRow("Playlist seq", "\(capture.stats.mediaSequence)")
             statRow("Repeat frames", "\(capture.stats.repeatFrames)")
@@ -88,6 +92,7 @@ struct ContentView: View {
             statRow("Stream server", capture.streamServer.isRunning ? "Running" : "Stopped")
             statRow("Cast", capture.castManager.state.label)
             statRow("Cast loads", "\(capture.stats.castLoadCount)")
+            statRow("Receiver lag", receiverLagText)
             if let castError = capture.stats.lastCastError {
                 HStack(alignment: .top) {
                     Text("Cast load error").foregroundColor(.gray)
@@ -151,7 +156,7 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
-            Text("Auto detects rotation. Force Landscape if detection fails.")
+            Text("Auto detects rotation. Land L / Land R force a sideways direction if detection fails.")
                 .font(.caption)
                 .foregroundColor(.gray)
         }
@@ -162,6 +167,25 @@ struct ContentView: View {
         return capture.stats.keepAlivePlaying
             ? "Active · playing"
             : "Active · NOT playing"
+    }
+
+    private var publishLagText: String {
+        // fix13: a healthy lag can be slightly negative (segment
+        // closed a hair before its wall-mapped content end), so
+        // "no data yet" is the -999 sentinel, not any negative.
+        let lag = capture.stats.segmentPublishLagSeconds
+        return lag <= -999 ? "—" : String(format: "%.2f s", lag)
+    }
+
+    private var receiverLagText: String {
+        // fix14: show true delay (our stream clock) first; the
+        // receiver's self-reported lag under-reads badly.
+        let lag = capture.stats.receiverLagSeconds
+        let trueDelay = capture.stats.trueDelaySeconds
+        let seeks = capture.stats.castDriftSeekCount
+        let trueText = trueDelay <= -999 ? "—" : String(format: "%.1f s", trueDelay)
+        let lagText = lag < 0 ? "—" : String(format: "%.1f s", lag)
+        return "true \(trueText) · reported \(lagText) · seeks \(seeks)"
     }
 
     private var lastSegmentText: String {
@@ -234,6 +258,24 @@ struct ContentView: View {
             .opacity((!capture.isCapturing && capture.state != .presentingPicker) ? 0.4 : 1)
         }
         .font(.headline)
+    }
+
+    private var nativeTest: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                Button {
+                    native.startTest()
+                } label: {
+                    Label("Native TV Connect", systemImage: "bolt.fill")
+                        .padding(.vertical, 10).padding(.horizontal, 14)
+                }
+                .background(Color.white.opacity(0.12)).cornerRadius(12)
+                Button { native.stop() } label: { Text("Stop Test") }
+                    .foregroundColor(.gray)
+            }
+            Text("M6 native receiver: \(native.status)")
+                .font(.caption).foregroundColor(.gray)
+        }
     }
 
     private var streamInfo: some View {

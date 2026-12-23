@@ -7,6 +7,11 @@ import Network
 /// M6.1 replaces test packets with real H.264 access units.
 @MainActor
 final class NativeTransport: ObservableObject {
+    static let shared = NativeTransport()
+    /// M6.1: true when connected; read from encoder queue.
+    nonisolated(unsafe) var isConnected = false
+    nonisolated(unsafe) private var videoConnection: NWConnection?
+    nonisolated(unsafe) private(set) var sentVideoFrames = 0
     @Published private(set) var status = "idle"
     private var browser: NWBrowser?
     private var connection: NWConnection?
@@ -47,8 +52,9 @@ final class NativeTransport: ObservableObject {
                 guard let self else { return }
                 switch state {
                 case .ready:
-                    self.status = "connected, sending test packets"
-                    self.startTestPackets()
+                    self.status = "connected (native video ready)"
+                    self.videoConnection = conn
+                    self.isConnected = true
                 case .failed(let error):
                     self.status = "connect failed: \(error)"
                 case .cancelled:
@@ -94,7 +100,26 @@ final class NativeTransport: ObservableObject {
         }
     }
 
+    /// M6.1: send one Annex B access unit. Called from the encoder
+    /// callback queue; drops silently when not connected.
+    nonisolated func sendVideo(data: Data, ptsUs: Int64, isKeyframe: Bool) {
+        guard isConnected, let connection = videoConnection else { return }
+        var packet = Data()
+        packet.reserveCapacity(data.count + 14)
+        packet.append(1) // type 1 = video
+        var pts = ptsUs.bigEndian
+        withUnsafeBytes(of: &pts) { packet.append(contentsOf: $0) }
+        packet.append(isKeyframe ? 1 : 0)
+        var len = UInt32(data.count).bigEndian
+        withUnsafeBytes(of: &len) { packet.append(contentsOf: $0) }
+        packet.append(data)
+        sentVideoFrames += 1
+        connection.send(content: packet, completion: .contentProcessed { _ in })
+    }
+
     func stop() {
+        isConnected = false
+        videoConnection = nil
         testTimer?.cancel()
         testTimer = nil
         browser?.cancel()
