@@ -62,6 +62,15 @@ final class CastManager: NSObject, ObservableObject {
     private var lastDriftSeekAt = Date.distantPast
     /// fix17: last loaded stream URL, for emergency reload.
     private var lastStreamURL: URL?
+    /// fix18: anchored delay estimator. The receiver's position
+    /// epoch changes across reloads/seeks, so absolute true
+    /// delay (origin wall vs position) eventually reads garbage
+    /// (671 s observed Dec 23 soak, ~22 min in). Instead anchor
+    /// an estimate and integrate: delay += wallDelta - posDelta.
+    /// Position jumps (seek/reload) re-anchor.
+    private var delayEstimate: Double = -999
+    private var lastPositionSample: Double = -999
+    private var lastSampleAt: Date?
     private var lastLoadAt = Date.distantPast
     private var consecutiveDeepLagTicks = 0
 
@@ -193,13 +202,35 @@ final class CastManager: NSObject, ObservableObject {
             let contentWall = originWallDate.addingTimeInterval(position - 1.4)
             trueDelay = Date().timeIntervalSince(contentWall)
         }
-        trueDelaySeconds = trueDelay
+        // fix18: anchored estimator (see delayEstimate). Absolute
+        // trueDelay only seeds the anchor when sane (0-30 s).
+        let now = Date()
+        if delayEstimate <= -999 || lastPositionSample <= -999 {
+            delayEstimate = (trueDelay >= 0 && trueDelay <= 30) ? trueDelay : 6.0
+        } else if let lastSampleAt {
+            let wallDelta = now.timeIntervalSince(lastSampleAt)
+            let posDelta = position - lastPositionSample
+            if posDelta < -2 || posDelta > wallDelta + 30 {
+                // Seek/reload epoch jump: re-anchor if absolute
+                // reading is sane, else keep estimate (the seek
+                // targeted ~5 s, reload ~6 s).
+                if trueDelay >= 0 && trueDelay <= 30 {
+                    delayEstimate = trueDelay
+                }
+            } else if wallDelta > 0 && wallDelta < 10 {
+                delayEstimate += wallDelta - posDelta
+                delayEstimate = min(60, max(0, delayEstimate))
+            }
+        }
+        lastPositionSample = position
+        lastSampleAt = now
+        trueDelaySeconds = delayEstimate
         // Let initial buffering settle after load.
         guard Date().timeIntervalSince(lastLoadAt) > 10 else { return }
         // Drift on true delay when we have it; the receiver's
         // self-reported lag under-reads by ~8 s (Dec 22), so
         // fall back to it only without a stream clock.
-        let effectiveLag = (trueDelay > -100 && trueDelay < 120) ? trueDelay : lag
+        let effectiveLag = delayEstimate > -999 ? delayEstimate : lag
         if effectiveLag > 6.5 {
             consecutiveDeepLagTicks += 1
         } else {
