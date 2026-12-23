@@ -197,18 +197,23 @@ final class CastManager: NSObject, ObservableObject {
         // self-reported lag under-reads by ~8 s (Dec 22), so
         // fall back to it only without a stream clock.
         let effectiveLag = (trueDelay > -100 && trueDelay < 120) ? trueDelay : lag
-        if effectiveLag > 5.5 {
+        if effectiveLag > 6.5 {
             consecutiveDeepLagTicks += 1
         } else {
             consecutiveDeepLagTicks = 0
         }
         guard consecutiveDeepLagTicks >= 6,
-              Date().timeIntervalSince(lastDriftSeekAt) > 30 else { return }
-        // Seek forward by the excess over a 3.5 s target delay,
+              Date().timeIntervalSince(lastDriftSeekAt) > 60 else { return }
+        // fix15: target 5.0 s true delay, not 3.5. fix14's 3.5 s
+        // target made playback bursty again (Dec 22) — same
+        // shallow-buffer failure as fix11. The receiver needs
+        // ~5 s depth to stay smooth; 5 smooth beats 3.5 bursty
+        // and crushes the 13 s uncorrected settle.
+        // Seek forward by the excess over the target delay,
         // in position-timeline seconds. Deliberately NOT clamped
         // to the receiver's reported seekable edge: that edge is
         // the bogus number that made fix11-13 seeks no-ops.
-        let target = position + (effectiveLag - 3.5)
+        let target = position + (effectiveLag - 5.0)
         guard target > position + 1.0 else { return }
         let options = GCKMediaSeekOptions()
         options.interval = target
