@@ -83,11 +83,13 @@ final class TSMuxer {
     /// stall margin before eviction without inviting the
     /// receiver to park at the window start (playPosition is no
     /// longer set, so it shouldn't).
-    // fix16: 20 s window (was 10). App-switch stalls pushed the
-    // playhead 22 s behind live; with a 10 s window its segments
-    // had already evicted, compounding skips. Deeper window =
-    // stall margin; drift seek still prevents parking deep.
-    private let maxSegments = 20
+    // fix17: 6 s window. fix16's 20 s window backfired (Dec 23):
+    // the receiver parks near the window start, so a bigger
+    // window just lets it park deeper (15 s+ true delay at
+    // startup, seeks not recovering). A 6 s window caps parking
+    // depth; emergency Cast reload (CastManager) handles stalls
+    // that push past it instead of eviction margin.
+    private let maxSegments = 6
     private var lastSegmentClosedAt: Date?
 
     /// Host-clock seconds of the first video frame; nil until streaming.

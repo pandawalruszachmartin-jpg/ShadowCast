@@ -60,6 +60,8 @@ final class CastManager: NSObject, ObservableObject {
     @Published private(set) var trueDelaySeconds: Double = -999
     @Published private(set) var driftSeekCount = 0
     private var lastDriftSeekAt = Date.distantPast
+    /// fix17: last loaded stream URL, for emergency reload.
+    private var lastStreamURL: URL?
     private var lastLoadAt = Date.distantPast
     private var consecutiveDeepLagTicks = 0
 
@@ -132,6 +134,7 @@ final class CastManager: NSObject, ObservableObject {
         // (live edge area for live streams). We previously set 0,
         // i.e. start of stream/window — a prime suspect for the
         // receiver parking 6-7 s behind and staying there.
+        lastStreamURL = streamURL
         let request = remoteMediaClient.loadMedia(mediaInfo, with: loadOptions)
         request.delegate = self
         loadRequest = request
@@ -202,16 +205,23 @@ final class CastManager: NSObject, ObservableObject {
         } else {
             consecutiveDeepLagTicks = 0
         }
-        // fix16: emergency bypass. Dec 23 soak: Control Center /
-        // app-switch stalls pushed true delay to 22 s and the
-        // 60 s seek cap left it parked there, skipping. Above
-        // 10 s true delay, seek after ~1.5 s of ticks with only
-        // a 15 s cap; normal 6.5 s drift keeps the gentle rules.
-        let emergency = effectiveLag > 10
-        let ticksNeeded = emergency ? 3 : 6
-        let capSeconds = emergency ? 15.0 : 60.0
-        guard consecutiveDeepLagTicks >= ticksNeeded,
-              Date().timeIntervalSince(lastDriftSeekAt) > capSeconds else { return }
+        // fix17: emergency RELOAD, not seek. Dec 23: seeks do not
+        // recover a receiver parked 15-22 s deep (4 seeks, still
+        // skipping) — its reported seekable range excludes the
+        // true live edge, so seeks land inside the parked zone.
+        // A fresh load re-runs the live-edge start that works at
+        // startup. Above 12 s true delay sustained ~1.5 s, reload
+        // (max once per 30 s). Normal drift keeps fix15 seek rules.
+        if effectiveLag > 12, consecutiveDeepLagTicks >= 3,
+           Date().timeIntervalSince(lastLoadAt) > 30,
+           let url = lastStreamURL {
+            NSLog("ShadowCast: emergency reload trueDelay %.1fs", effectiveLag)
+            driftSeekCount += 1
+            _ = load(streamURL: url)
+            return
+        }
+        guard consecutiveDeepLagTicks >= 6,
+              Date().timeIntervalSince(lastDriftSeekAt) > 60 else { return }
         // fix15: target 5.0 s true delay, not 3.5. fix14's 3.5 s
         // target made playback bursty again (Dec 22) — same
         // shallow-buffer failure as fix11. The receiver needs
