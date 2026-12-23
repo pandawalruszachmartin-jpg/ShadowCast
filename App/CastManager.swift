@@ -202,8 +202,16 @@ final class CastManager: NSObject, ObservableObject {
         } else {
             consecutiveDeepLagTicks = 0
         }
-        guard consecutiveDeepLagTicks >= 6,
-              Date().timeIntervalSince(lastDriftSeekAt) > 60 else { return }
+        // fix16: emergency bypass. Dec 23 soak: Control Center /
+        // app-switch stalls pushed true delay to 22 s and the
+        // 60 s seek cap left it parked there, skipping. Above
+        // 10 s true delay, seek after ~1.5 s of ticks with only
+        // a 15 s cap; normal 6.5 s drift keeps the gentle rules.
+        let emergency = effectiveLag > 10
+        let ticksNeeded = emergency ? 3 : 6
+        let capSeconds = emergency ? 15.0 : 60.0
+        guard consecutiveDeepLagTicks >= ticksNeeded,
+              Date().timeIntervalSince(lastDriftSeekAt) > capSeconds else { return }
         // fix15: target 5.0 s true delay, not 3.5. fix14's 3.5 s
         // target made playback bursty again (Dec 22) — same
         // shallow-buffer failure as fix11. The receiver needs
