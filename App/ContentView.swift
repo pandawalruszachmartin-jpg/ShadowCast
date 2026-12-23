@@ -5,6 +5,7 @@ import SwiftUI
 /// dark — diagnostics first, pretty later.
 struct ContentView: View {
     @EnvironmentObject private var capture: CaptureManager
+    @StateObject private var native = NativeTransport()
 
     var body: some View {
         ZStack {
@@ -17,6 +18,7 @@ struct ContentView: View {
                     presetPicker
                     orientationPicker
                     controls
+                    nativeTest
                     streamInfo
                     footnote
                 }
@@ -256,6 +258,24 @@ struct ContentView: View {
             .opacity((!capture.isCapturing && capture.state != .presentingPicker) ? 0.4 : 1)
         }
         .font(.headline)
+    }
+
+    private var nativeTest: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                Button {
+                    native.startTest()
+                } label: {
+                    Label("Native TV Test", systemImage: "bolt.fill")
+                        .padding(.vertical, 10).padding(.horizontal, 14)
+                }
+                .background(Color.white.opacity(0.12)).cornerRadius(12)
+                Button { native.stop() } label: { Text("Stop Test") }
+                    .foregroundColor(.gray)
+            }
+            Text("M6 native receiver: \(native.status)")
+                .font(.caption).foregroundColor(.gray)
+        }
     }
 
     private var streamInfo: some View {
