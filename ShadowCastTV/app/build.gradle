@@ -9,8 +9,8 @@ android {
         applicationId "com.zach.shadowcasttv"
         minSdk 28
         targetSdk 35
-        versionCode 3
-        versionName "0.3.0"
+        versionCode 4
+        versionName "0.3.1"
     }
     signingConfigs {
         // Pinned debug key (personal sideload only) so CI builds

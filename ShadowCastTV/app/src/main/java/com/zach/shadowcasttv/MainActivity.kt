@@ -52,6 +52,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             setPadding(32, 24, 32, 24)
         }
         root.addView(status, FrameLayout.LayoutParams(-2, -2))
+        // Tap anywhere (or press any remote key) toggles the stats
+        // overlay. Starts visible for diagnostics.
+        root.setOnClickListener {
+            status.visibility =
+                if (status.visibility == android.view.View.VISIBLE)
+                    android.view.View.GONE else android.view.View.VISIBLE
+        }
+        root.isFocusable = true
+        root.isClickable = true
         setContentView(root)
         show("ShadowCast TV M6.2\nstarting…")
         startServer()
@@ -261,6 +270,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 override fun onServiceUnregistered(i: NsdServiceInfo) {}
                 override fun onUnregistrationFailed(i: NsdServiceInfo, e: Int) {}
             })
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.action == android.view.KeyEvent.ACTION_DOWN) {
+            status.visibility =
+                if (status.visibility == android.view.View.VISIBLE)
+                    android.view.View.GONE else android.view.View.VISIBLE
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onDestroy() {

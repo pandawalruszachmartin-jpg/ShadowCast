@@ -6,6 +6,7 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject private var capture: CaptureManager
     @ObservedObject private var native = NativeTransport.shared
+    @State private var statsExpanded = false
 
     var body: some View {
         ZStack {
@@ -66,57 +67,66 @@ struct ContentView: View {
                 }
             }
 
-            Divider().background(Color.gray.opacity(0.4))
+            DisclosureGroup(isExpanded: $statsExpanded) {
+                VStack(alignment: .leading, spacing: 10) {
+                Divider().background(Color.gray.opacity(0.4))
 
-            statRow("Video frames", "\(capture.stats.videoFrames)")
-            statRow("Frame rate", String(format: "%.1f fps", capture.stats.framesPerSecond))
-            statRow("Frame size", frameSizeText)
-            statRow("Orientation", orientationText)
-            statRow("Content rect", capture.stats.contentRectLabel)
-            statRow("Audio buffers", "\(capture.stats.audioBuffers)")
-            statRow("Mic buffers", "\(capture.stats.microphoneBuffers)")
-            statRow("Encoded video", "\(capture.stats.encodedVideoFrames) frames")
-            statRow("Encode rate", String(format: "%.1f fps", capture.stats.encodedFramesPerSecond))
-            statRow("Encoded size", encodedSizeText)
-            statRow("Encoder", encoderText)
-            statRow("Encoded audio", "\(capture.stats.encodedAudioFrames) frames")
-            statRow("HLS segments", "\(capture.stats.segmentsProduced) made · \(capture.stats.segmentsBuffered) buffered")
-            statRow("Segment rate", String(format: "%.2f /s", capture.stats.segmentRatePerSecond))
-            statRow("Last segment", lastSegmentText)
-            statRow("Last EXTINF", String(format: "%.2f s", capture.stats.lastSegmentDuration))
-            statRow("Publish lag", publishLagText)
-            statRow("Discontinuities", "\(capture.stats.discontinuityCount)")
-            statRow("Playlist seq", "\(capture.stats.mediaSequence)")
-            statRow("Repeat frames", "\(capture.stats.repeatFrames)")
-            statRow("Audio buffers/s", String(format: "%.1f", capture.stats.audioBuffersPerSecond))
-            statRow("Stream server", capture.streamServer.isRunning ? "Running" : "Stopped")
-            statRow("Cast", capture.castManager.state.label)
-            statRow("Cast loads", "\(capture.stats.castLoadCount)")
-            statRow("Receiver lag", receiverLagText)
-            if let castError = capture.stats.lastCastError {
-                HStack(alignment: .top) {
-                    Text("Cast load error").foregroundColor(.gray)
-                    Spacer()
-                    Text(castError)
-                        .font(.caption.monospacedDigit())
-                        .foregroundColor(.red)
-                        .multilineTextAlignment(.trailing)
+                statRow("Video frames", "\(capture.stats.videoFrames)")
+                statRow("Frame rate", String(format: "%.1f fps", capture.stats.framesPerSecond))
+                statRow("Frame size", frameSizeText)
+                statRow("Orientation", orientationText)
+                statRow("Content rect", capture.stats.contentRectLabel)
+                statRow("Audio buffers", "\(capture.stats.audioBuffers)")
+                statRow("Mic buffers", "\(capture.stats.microphoneBuffers)")
+                statRow("Encoded video", "\(capture.stats.encodedVideoFrames) frames")
+                statRow("Encode rate", String(format: "%.1f fps", capture.stats.encodedFramesPerSecond))
+                statRow("Encoded size", encodedSizeText)
+                statRow("Encoder", encoderText)
+                statRow("Encoded audio", "\(capture.stats.encodedAudioFrames) frames")
+                statRow("HLS segments", "\(capture.stats.segmentsProduced) made · \(capture.stats.segmentsBuffered) buffered")
+                statRow("Segment rate", String(format: "%.2f /s", capture.stats.segmentRatePerSecond))
+                statRow("Last segment", lastSegmentText)
+                statRow("Last EXTINF", String(format: "%.2f s", capture.stats.lastSegmentDuration))
+                statRow("Publish lag", publishLagText)
+                statRow("Discontinuities", "\(capture.stats.discontinuityCount)")
+                statRow("Playlist seq", "\(capture.stats.mediaSequence)")
+                statRow("Repeat frames", "\(capture.stats.repeatFrames)")
+                statRow("Audio buffers/s", String(format: "%.1f", capture.stats.audioBuffersPerSecond))
+                statRow("Stream server", capture.streamServer.isRunning ? "Running" : "Stopped")
+                statRow("Cast", capture.castManager.state.label)
+                statRow("Cast loads", "\(capture.stats.castLoadCount)")
+                statRow("Receiver lag", receiverLagText)
+                if let castError = capture.stats.lastCastError {
+                    HStack(alignment: .top) {
+                        Text("Cast load error").foregroundColor(.gray)
+                        Spacer()
+                        Text(castError)
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.red)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    .font(.subheadline)
                 }
-                .font(.subheadline)
-            }
-            statRow("App state", capture.stats.appState)
-            statRow("Keepalive", keepAliveText)
-            if let streamError = capture.stats.lastStreamError {
-                HStack(alignment: .top) {
-                    Text("Stream error").foregroundColor(.gray)
-                    Spacer()
-                    Text(streamError)
-                        .font(.caption.monospacedDigit())
-                        .foregroundColor(.red)
-                        .multilineTextAlignment(.trailing)
+                statRow("App state", capture.stats.appState)
+                statRow("Keepalive", keepAliveText)
+                if let streamError = capture.stats.lastStreamError {
+                    HStack(alignment: .top) {
+                        Text("Stream error").foregroundColor(.gray)
+                        Spacer()
+                        Text(streamError)
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.red)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    .font(.subheadline)
                 }
-                .font(.subheadline)
+                }
+            } label: {
+                Text("Stats")
+                    .font(.headline)
+                    .foregroundColor(.white)
             }
+            .accentColor(.gray)
         }
         .padding(16)
         .background(Color.white.opacity(0.06))
