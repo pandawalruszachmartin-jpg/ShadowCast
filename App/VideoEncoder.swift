@@ -378,7 +378,11 @@ final class VideoEncoder {
         // pairing; CAVLC with High is undefined per VT docs),
         // kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality.
         // Chromecast decodes Main profile fine.
-        setProperty(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel)
+        // M6.4: Baseline profile for Game preset — cheapest encode
+        // path, quality be damned, latency is the product.
+        setProperty(kVTCompressionPropertyKey_ProfileLevel,
+                    preset == .game ? kVTProfileLevel_H264_Baseline_AutoLevel
+                                    : kVTProfileLevel_H264_Main_AutoLevel)
         setProperty(kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC)
         setProperty(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue)
         setProperty(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: preset.videoBitrate))

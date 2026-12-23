@@ -62,7 +62,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         root.isFocusable = true
         root.isClickable = true
         setContentView(root)
-        show("ShadowCast TV M6.2\nstarting…")
+        show("ShadowCast TV M6.4\nstarting…")
         startServer()
     }
 
@@ -97,7 +97,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 val port = server.localPort
                 registerService(port)
                 while (running) {
-                    show("ShadowCast TV M6.2\nwaiting for iPhone\nIP ${localIp()}  port $port")
+                    show("ShadowCast TV M6.4\nwaiting for iPhone\nIP ${localIp()}  port $port")
                     val socket = server.accept()
                     socket.tcpNoDelay = true
                     show("connected: ${socket.inetAddress.hostAddress}")
@@ -219,7 +219,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
                 val c = codec!!
                 // Feed input; drop frame if no buffer quickly (latency > completeness).
-                val inIdx = c.dequeueInputBuffer(5_000)
+                val inIdx = c.dequeueInputBuffer(0)
                 if (inIdx >= 0) {
                     val buf = c.getInputBuffer(inIdx)!!
                     buf.clear()
@@ -228,13 +228,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     c.queueInputBuffer(inIdx, 0, payload.size, ptsUs, codecFlags)
                     frames++
                 }
-                // Drain output, render immediately.
+                // M6.4 frame-drop: render only the NEWEST decoded
+                // frame; stale ones are released unrendered so delay
+                // stays at the floor instead of accumulating.
+                var newest = -1
                 while (true) {
                     val outIdx = c.dequeueOutputBuffer(bufferInfo, 0)
                     if (outIdx >= 0) {
-                        c.releaseOutputBuffer(outIdx, true)
-                        rendered++
+                        if (newest >= 0) c.releaseOutputBuffer(newest, false)
+                        newest = outIdx
                     } else break
+                }
+                if (newest >= 0) {
+                    c.releaseOutputBuffer(newest, true)
+                    rendered++
                 }
                 val now = System.currentTimeMillis()
                 if (now - lastReport > 1000) {

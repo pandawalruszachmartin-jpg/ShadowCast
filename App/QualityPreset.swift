@@ -7,6 +7,7 @@ import Foundation
 /// stream resolution never changes when the phone rotates. Capture
 /// itself runs at native resolution.
 enum QualityPreset: String, CaseIterable, Identifiable {
+    case game
     case low
     case balanced
     case high
@@ -15,6 +16,7 @@ enum QualityPreset: String, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
+        case .game: return "Game"
         case .low: return "Low"
         case .balanced: return "Balanced"
         case .high: return "High"
@@ -24,6 +26,7 @@ enum QualityPreset: String, CaseIterable, Identifiable {
     /// Bounding box the encoded video must fit within, in pixels.
     var maxWidth: Int {
         switch self {
+        case .game: return 960
         case .low: return 960
         case .balanced: return 1280
         case .high: return 1920
@@ -32,6 +35,7 @@ enum QualityPreset: String, CaseIterable, Identifiable {
 
     var maxHeight: Int {
         switch self {
+        case .game: return 540
         case .low: return 540
         case .balanced: return 720
         case .high: return 1080
@@ -41,6 +45,7 @@ enum QualityPreset: String, CaseIterable, Identifiable {
     /// Target H.264 video bitrate.
     var videoBitrate: Int {
         switch self {
+        case .game: return 2_500_000
         case .low: return 1_500_000
         case .balanced: return 3_000_000
         case .high: return 6_000_000
@@ -50,7 +55,10 @@ enum QualityPreset: String, CaseIterable, Identifiable {
     /// AAC-LC audio bitrate (stereo, 48 kHz).
     var audioBitrate: Int { 128_000 }
 
-    var framesPerSecond: Int { 30 }
+    /// M6.4: Game preset trades pixels for time — 540p60 software
+    /// encode is far lighter per frame than 720p/1080p30, and 60 fps
+    /// halves the frame-tick wait on both ends.
+    var framesPerSecond: Int { self == .game ? 60 : 30 }
 
     /// fix10: fixed landscape TV canvas. The encoded stream is
     /// ALWAYS this size; portrait content is pillarboxed inside it
