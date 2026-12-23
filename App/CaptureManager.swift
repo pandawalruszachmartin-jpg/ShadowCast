@@ -129,7 +129,7 @@ final class CaptureManager: NSObject, ObservableObject {
 
     /// Thread-safe counters written from ScreenCaptureKit's sample queues.
     private let counter = SampleCounter()
-    private var statsTimer: Timer?
+    private var statsTimer: DispatchSourceTimer? // fix19
     private var lastFPSCount = 0
     private var lastFPSTime = Date()
 
@@ -388,15 +388,26 @@ final class CaptureManager: NSObject, ObservableObject {
 
     private func startStatsTimer() {
         stopStatsTimer()
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        // fix19: DispatchSourceTimer on a background queue, not a
+        // main-runloop Timer. Dec 23 soak: perma-buffering while
+        // the video played in background, fixed instantly by
+        // foregrounding ShadowCast — iOS throttles/coalesces
+        // main-runloop timers in background, starving drift
+        // correction, silence fill, and Cast load checks, all of
+        // which ride refreshStats.
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
             Task { @MainActor in
                 self?.refreshStats()
             }
         }
+        timer.resume()
+        statsTimer = timer
     }
 
     private func stopStatsTimer() {
-        statsTimer?.invalidate()
+        statsTimer?.cancel()
         statsTimer = nil
     }
 

@@ -217,7 +217,7 @@ final class CastManager: NSObject, ObservableObject {
                 if trueDelay >= 0 && trueDelay <= 30 {
                     delayEstimate = trueDelay
                 }
-            } else if wallDelta > 0 && wallDelta < 10 {
+            } else if wallDelta > 0 && wallDelta < 120 { // fix19: sparse background ticks still integrate
                 delayEstimate += wallDelta - posDelta
                 delayEstimate = min(60, max(0, delayEstimate))
             }
